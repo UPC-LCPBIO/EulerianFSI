@@ -739,11 +739,19 @@ function _build_explicit_stage!(work::IMEXWorkspace, s::Int, dt::Float64, contex
     return nothing
 end
 
-function _build_resource_stage!(work::IMEXWorkspace, s::Int, dt::Float64, context::IMEXContext, diffusion_operator)
+function _build_resource_stage!(
+    work::IMEXWorkspace,
+    s::Int,
+    dt::Float64,
+    context::IMEXContext,
+    diffusion_operator;
+    explicit_tableau=A_EXPLICIT,
+    implicit_tableau=A_IMPLICIT,
+)
     copyto!(work.rhs_c, work.c_n)
     for j in 1:(s - 1)
-        a_exp = Float64(A_EXPLICIT[s][j])
-        a_imp = Float64(A_IMPLICIT[s][j])
+        a_exp = Float64(explicit_tableau[s][j])
+        a_imp = Float64(implicit_tableau[s][j])
         if a_exp != 0.0 || a_imp != 0.0
             @. work.rhs_c += dt * (a_exp * work.E_c[j] + a_imp * work.I_c[j])
         end
@@ -754,7 +762,7 @@ function _build_resource_stage!(work::IMEXWorkspace, s::Int, dt::Float64, contex
         return nothing
     end
 
-    a_ss = Float64(A_IMPLICIT[s][s])
+    a_ss = Float64(implicit_tableau[s][s])
     alpha = dt * a_ss
     @. work.rhs_c += alpha * diffusion_operator.boundary
     lhs = _shifted_identity(diffusion_operator.matrix, alpha)
@@ -941,21 +949,12 @@ function _accumulate_growth_viscous_force!(work::IMEXWorkspace, context::IMEXCon
     return nothing
 end
 
-function _evaluate_stage_tendencies!(
-    work::IMEXWorkspace,
-    s::Int,
-    t_stage::Float64,
-    context::IMEXContext,
-    viscous_operator,
-    diffusion_operator,
-)
+"""Explicit momentum forces of stage `s`, stored in `E_uv[s]`."""
+function _momentum_explicit_tendency!(work::IMEXWorkspace, s::Int, t_stage::Float64, context::IMEXContext)
     metrics = context.metrics
     bcs = context.bcs
     models = context.models
 
-    # ------------------------------------------------------------------
-    # Momentum explicit terms.
-    # ------------------------------------------------------------------
     Cu, Cv = material_convection(
         work.U_stage,
         work.V_stage,
@@ -984,23 +983,15 @@ function _evaluate_stage_tendencies!(
     _accumulate_elastic_force!(work, context)
     _accumulate_growth_viscous_force!(work, context)
     _extract_compact_velocity!(work.E_uv[s], work.force_x, work.force_y, metrics)
+    return nothing
+end
 
-    # ------------------------------------------------------------------
-    # Interface transport.
-    # ------------------------------------------------------------------
-    work.E_phi[s] .= phase_field_rhs(
-        models.phase_field_method,
-        work.U_stage,
-        work.V_stage,
-        work.phi_stage,
-        work.G,
-        metrics,
-        bcs.phi,
-    )
+"""Explicit resource transport and consumption of stage `s`, stored in `E_c[s]`."""
+function _resource_explicit_tendency!(work::IMEXWorkspace, s::Int, context::IMEXContext)
+    metrics = context.metrics
+    bcs = context.bcs
+    models = context.models
 
-    # ------------------------------------------------------------------
-    # Resource transport and consumption.
-    # ------------------------------------------------------------------
     if models.growth_source isa NoGrowth &&
        models.diffusivity isa NoDiffusion &&
        models.resource_consumption isa NoResourceConsumption
@@ -1025,6 +1016,54 @@ function _evaluate_stage_tendencies!(
         )
         _copy_cell_to_vector!(work.E_c[s], E_c_matrix)
     end
+    return nothing
+end
+
+"""Implicit histories of stage `s`, evaluated on the projected stage state."""
+function _implicit_histories!(work::IMEXWorkspace, s::Int, viscous_operator, diffusion_operator)
+    if viscous_operator === nothing
+        fill!(work.I_uv[s], 0.0)
+    else
+        work.I_uv[s] .= apply_operator(viscous_operator, work.uv_stage)
+    end
+
+    if diffusion_operator === nothing
+        fill!(work.I_c[s], 0.0)
+    else
+        _copy_cell_to_vector!(work.rhs_c, work.c_stage)
+        work.I_c[s] .= apply_operator(diffusion_operator, work.rhs_c)
+    end
+    return nothing
+end
+
+function _evaluate_stage_tendencies!(
+    work::IMEXWorkspace,
+    s::Int,
+    t_stage::Float64,
+    context::IMEXContext,
+    viscous_operator,
+    diffusion_operator,
+)
+    metrics = context.metrics
+    bcs = context.bcs
+    models = context.models
+
+    _momentum_explicit_tendency!(work, s, t_stage, context)
+
+    # ------------------------------------------------------------------
+    # Interface transport.
+    # ------------------------------------------------------------------
+    work.E_phi[s] .= phase_field_rhs(
+        models.phase_field_method,
+        work.U_stage,
+        work.V_stage,
+        work.phi_stage,
+        work.G,
+        metrics,
+        bcs.phi,
+    )
+
+    _resource_explicit_tendency!(work, s, context)
 
     # ------------------------------------------------------------------
     # Structural tensor.
@@ -1051,22 +1090,7 @@ function _evaluate_stage_tendencies!(
     copyto!(work.E_sigma_yy[s], rhs_yy)
     copyto!(work.E_sigma_xy[s], rhs_xy)
 
-    # ------------------------------------------------------------------
-    # Implicit histories evaluated on the projected stage state.
-    # ------------------------------------------------------------------
-    if viscous_operator === nothing
-        fill!(work.I_uv[s], 0.0)
-    else
-        work.I_uv[s] .= apply_operator(viscous_operator, work.uv_stage)
-    end
-
-    if diffusion_operator === nothing
-        fill!(work.I_c[s], 0.0)
-    else
-        _copy_cell_to_vector!(work.rhs_c, work.c_stage)
-        work.I_c[s] .= apply_operator(diffusion_operator, work.rhs_c)
-    end
-
+    _implicit_histories!(work, s, viscous_operator, diffusion_operator)
     return nothing
 end
 
