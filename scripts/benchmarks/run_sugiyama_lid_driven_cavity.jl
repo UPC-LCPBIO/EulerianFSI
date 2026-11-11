@@ -1628,7 +1628,8 @@ function run_benchmark(cfg::BenchmarkConfig)
     if sp_io !== nothing
         println(sp_io, "step,time,dt,rejections,transport_cfl,min_phi,max_phi,max_abs_det_minus_1," *
                        "min_sigma_eigenvalue,max_divergence_residual,max_projection_constraint," *
-                       "biomass_balance_defect,biomass_change,biomass_production_realized,biomass_boundary_outflow")
+                       "biomass_balance_defect,biomass_change,biomass_production_realized,biomass_boundary_outflow," *
+                       "max_log_tensor_norm")
     end
 
     write_trajectory_header(trajectory_io)
@@ -1780,13 +1781,14 @@ function run_benchmark(cfg::BenchmarkConfig)
                     # A rejected trial step is retried with dt/2; the accepted dt is returned.
                     report, dt, rejections = integrate_step_admissible!(state, t, dt, context, work)
                     sp_rejections_total += rejections
-                    @printf(sp_io, "%d,%.16e,%.16e,%d,%.6e,%.16e,%.16e,%.16e,%.16e,%.6e,%.6e,%.6e,%.16e,%.16e,%.6e\n",
+                    @printf(sp_io, "%d,%.16e,%.16e,%d,%.6e,%.16e,%.16e,%.16e,%.16e,%.6e,%.6e,%.6e,%.16e,%.16e,%.6e,%.6e\n",
                         step + 1, t + dt, dt, rejections, report.transport_cfl,
                         report.minimum_phi, report.maximum_phi,
                         report.maximum_abs_sigma_determinant_error, report.minimum_sigma_eigenvalue,
                         report.maximum_divergence_residual, report.maximum_projection_constraint_linf,
                         report.biomass_balance_defect, report.biomass_change,
-                        report.biomass_production_realized, report.biomass_boundary_outflow)
+                        report.biomass_production_realized, report.biomass_boundary_outflow,
+                        report.maximum_log_tensor_norm)
                 else
                     report = integrate_step!(state, t, dt, context, work)
                 end

@@ -54,10 +54,17 @@ end
     @test p ≈ log(2.0) atol=1e-14
     @test abs(q) <= 1e-15
 
-    # Strongly stretched tensors remain SPD with unit determinant.
-    sxx, syy, sxy = sigma_from_psi(12.0, -5.0)
-    @test sxx * syy - sxy^2 ≈ 1.0 atol=1e-4
-    @test sxx > 0.0 && syy > 0.0
+    # Floating-point reconstruction: the determinant error grows like
+    # eps exp(2r), and the components remain SPD well below r ~ 18.
+    for r in (5.0, 10.0, 14.0)
+        for k in 1:64
+            theta = 2pi * k / 64 + 0.1
+            sxx, syy, sxy = sigma_from_psi(r * cos(theta), r * sin(theta))
+            determinant = sxx * syy - sxy^2
+            @test abs(determinant - 1.0) <= 4 * eps(Float64) * exp(2r)
+            @test determinant > 0.0 && sxx > 0.0 && syy > 0.0
+        end
+    end
 end
 
 """Integrate dPsi/dt = K(Psi, L(t)) pointwise with SSPRK(2,2)."""
@@ -243,6 +250,9 @@ end
         @test report.maximum_divergence_residual <= 1e-9
         @test abs(report.biomass_balance_defect) <= 1e-13
         @test report.transport_cfl <= 1.0
+        sp = work.structure_preserving
+        @test report.maximum_log_tensor_norm == maximum(hypot.(sp.psi_p_n, sp.psi_q_n))
+        @test 0.0 < report.maximum_log_tensor_norm < 18.0
     end
     mass = sum(state.phi[i, j] * metrics.dx_c[i] * metrics.dy_c[j] for i in 1:N, j in 1:N)
     @test abs(mass - mass0) <= 1e-8 * mass0
@@ -391,14 +401,14 @@ end
     end
 end
 
-function sp_channel(N; scheme, correction_top=Dirichlet(0.0))
+function sp_channel(N; scheme, correction_top=Dirichlet(0.0), u_top=Dirichlet(0.0))
     grid = generate_grid(1.0, 1.0, N, N; stretch_x=:uniform, stretch_y=:uniform)
     metrics = build_mesh_metrics(grid; periodic_x=true, periodic_y=false)
     px = Periodic()
     wall = Dirichlet(0.0)
     bc_s = BoundaryConditionSetup(px, px, Neumann(0.0), Dirichlet(1.0))
     bcs = FSIBoundaryConditions(
-        BoundaryConditionSetup(px, px, wall, wall),
+        BoundaryConditionSetup(px, px, wall, u_top),
         BoundaryConditionSetup(px, px, wall, wall),
         BoundaryConditionSetup(px, px, Neumann(0.0), correction_top),
         BoundaryConditionSetup(px, px, Neumann(0.0), Neumann(0.0)),
@@ -432,11 +442,31 @@ end
     N = 16
     outlet = StructurePreservingSSPIMEX2(open_outlet=true)
 
-    # Configurations outside the validated geometry are refused.
+    # Configurations that violate the assumptions of the outlet formulation are
+    # refused before the state is modified.
     _, context, work, state = sp_cavity(N; scheme=outlet)
     @test_throws ArgumentError integrate_step!(state, 0.0, 0.01, context, work)
-    metrics, context, work, state = sp_channel(N; scheme=outlet, correction_top=Neumann(0.0))
-    @test_throws ArgumentError integrate_step!(state, 0.0, 0.01, context, work)
+    varying = [0.1 * sin(2pi * (i - 1) / N) for i in 1:(N + 1)]
+    for (correction_top, u_top) in (
+        (Neumann(0.0), Dirichlet(0.0)),                    # no potential datum
+        (Dirichlet(0.1), Dirichlet(0.0)),                  # nonzero potential
+        (Dirichlet([k == 3 ? 1e-3 : 0.0 for k in 1:N]), Dirichlet(0.0)),
+        (Dirichlet(0.0), Dirichlet(varying)),              # d_x u != 0 on the edge
+    )
+        _, context, work, state = sp_channel(N; scheme=outlet, correction_top=correction_top, u_top=u_top)
+        snapshot = deepcopy(state)
+        @test_throws ArgumentError integrate_step!(state, 0.0, 0.01, context, work)
+        @test state.U == snapshot.U && state.V == snapshot.V && state.phi == snapshot.phi
+    end
+
+    # A constant, nonzero tangential velocity satisfies the assumptions.
+    for u_top in (Dirichlet(0.2), Dirichlet(fill(0.2, N + 1)))
+        _, context, work, state = sp_channel(N; scheme=outlet, u_top=u_top)
+        make_velocity_compatible!(state, context, work)
+        report = integrate_step!(state, 0.0, 0.1 / N, context, work)
+        @test report.maximum_divergence_residual <= 1e-9
+        @test report.non_spd_cells == 0
+    end
 
     # Growing biofilm in the x-periodic channel with an open upper edge.
     metrics, context, work, state = sp_channel(N; scheme=outlet)

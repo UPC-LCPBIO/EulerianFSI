@@ -7,8 +7,16 @@ Traceless logarithmic representation of the unimodular structural tensor,
 \Psi = \begin{pmatrix} p & q \\ q & -p \end{pmatrix},\qquad
 \exp(\Psi) = \cosh(r)\,I + \frac{\sinh r}{r}\,\Psi,\quad r = \sqrt{p^2 + q^2}.
 
-For every real pair `(p, q)` the reconstructed tensor is symmetric positive
+For every real pair `(p, q)` the exact exponential is symmetric positive
 definite with eigenvalues `e^{\pm r}` and `det(sigma) = 1`.
+
+In floating-point arithmetic the components are of size `cosh(r)` and carry
+rounding errors of order `eps cosh(r)`, so `det(sigma) - 1` and the relative
+error of the smaller eigenvalue `e^{-r}` are of order `eps e^{2r}`. In Float64
+this is about `1e-7` at `r = 10`, and positive definiteness of the computed
+components is no longer ensured for `r >~ log(1/eps)/2 ~ 18`. The log
+variables `(p, q)` are not subject to this cancellation; the limitation
+concerns the reconstruction of the tensor components.
 
 For smooth fields the kinematic equation of `StructureTensor`,
 `D_v sigma/Dt = L_e sigma + sigma L_e^T` with `L_e = grad(v) - K_g`, is
@@ -225,10 +233,14 @@ Advection-Diffusion Problems, Notes Numer. Fluid Mech. 45, Vieweg, 1993,
 non-periodic domain use the first-order upwind value, and physical boundary
 faces use the boundary states of `StructureTensor`, including inflow data.
 
-The reconstruction uses cell differences without metric weights, so it is
-third-order upwind-biased on uniform meshes only. On stretched meshes the
-operator remains conservative and every face value still defines a
-unimodular SPD tensor, but its formal accuracy is reduced.
+The unlimited reconstruction is the third-order upwind-biased `kappa = 1/3`
+scheme on uniform meshes. The limiter reduces it to first order at local
+extrema and steep gradients, so the observed global convergence order is
+lower wherever limiting is active. The reconstruction uses cell differences
+without metric weights; on stretched meshes the operator remains
+conservative but its formal accuracy is reduced further. The face values
+of `p` and `q` are real, so in exact arithmetic they define a unimodular SPD
+tensor.
 """
 function log_tensor_advection(field, U, V, metrics::MeshMetrics, bc::BoundaryConditionSetup)
     Nx, Ny = metrics.Nx, metrics.Ny

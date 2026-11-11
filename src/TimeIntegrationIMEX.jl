@@ -131,8 +131,10 @@ advanced as `sigma = exp(Psi)`.
   default `beta = 1` is an empirical choice. The `safety_cutoff` reset of
   `GeometricStructureExtension` is not applied.
 
-Every reconstructed tensor is symmetric positive definite with
-`det(sigma) = 1`. A step is admissible when every transport stage satisfies
+In exact arithmetic every reconstructed tensor is symmetric positive definite
+with `det(sigma) = 1`. In Float64 the reconstruction error grows like
+`eps exp(2 r)` with `r = |Psi|`; the step report records the maximum of `r`
+(see `LogStructureTensor`). A step is admissible when every transport stage satisfies
 `transport_cfl_number <= cfl_max`; otherwise `integrate_step!` throws
 `InadmissibleTimeStep` without modifying the state, and
 `integrate_step_admissible!` retries with `dt/2` up to `max_rejections` times.
@@ -147,7 +149,8 @@ momentum unknown on the half control volume between the last cell centre and
 normal viscous stress on `Gamma` is taken as `2 mu G`, which assumes that the
 tangential datum is constant along `Gamma` (e.g. `u = 0`); the tangential
 stress uses that datum. It is restricted to an x-periodic channel with
-Dirichlet data for `U`, `V` and the correction potential on the upper edge, and
+Dirichlet data for `U`, `V` and the correction potential on the upper edge, a
+vanishing correction potential and a constant tangential velocity there, and
 is refused for any other configuration. With `open_outlet = false` the upper
 edge keeps the face-velocity treatment of the four-stage scheme.
 """
@@ -1487,7 +1490,12 @@ and the stage weights `b = (1/2, 1/2)`:
   through the non-periodic boundary at stage `s`;
 - `biomass_balance_defect`: `change - production_realized + boundary_outflow`,
   which vanishes up to round-off;
-- `maximum_divergence_residual`: `max_s ||D_h v_s - G_s||_inf`.
+- `maximum_divergence_residual`: `max_s ||D_h v_s - G_s||_inf`;
+- `maximum_log_tensor_norm`: `r_max = max_i |Psi_i|` at `t_{n+1}`, with
+  `|Psi| = sqrt(p^2 + q^2)`. The reconstructed Float64 components have errors
+  in `det(sigma)` and in the smaller eigenvalue of relative size about
+  `eps exp(2 r_max)`; positive definiteness of the stored components is not
+  ensured for `r_max >~ 18`.
 """
 struct StructurePreservingStepReport
     maximum_projection_constraint_linf::Float64
@@ -1505,6 +1513,7 @@ struct StructurePreservingStepReport
     biomass_boundary_outflow::Float64
     biomass_balance_defect::Float64
     maximum_divergence_residual::Float64
+    maximum_log_tensor_norm::Float64
 end
 
 """
@@ -1714,15 +1723,35 @@ end
 # Open outlet: half-cell momentum of the upper-edge normal velocity
 # ------------------------------------------------------------------------------
 
+"""
+Check the assumptions of the outlet formulation: an x-periodic channel,
+Dirichlet data for `U`, `V` and the correction potential on the upper edge,
+a vanishing correction potential (`q = 0` on `Gamma`), and a tangential
+velocity that is constant along `Gamma`, so that `d_x u = 0` there and the
+normal viscous stress reduces to `2 mu G`.
+"""
 function _validate_open_outlet(context::IMEXContext)
     metrics = context.metrics
     bcs = context.bcs
+    Nx = metrics.Nx
     (metrics.periodic_x && !metrics.periodic_y) || throw(ArgumentError(
         "open_outlet is implemented for an x-periodic channel with an open upper edge only."
     ))
     (bcs.correction.top isa Dirichlet && bcs.U.top isa Dirichlet && bcs.V.top isa Dirichlet) || throw(ArgumentError(
         "open_outlet requires Dirichlet data for the correction potential and for U and V on the upper edge."
     ))
+    tol = 100 * eps(Float64)
+    for i in 1:Nx
+        abs(Float64(boundary_value(bcs.correction.top, i))) <= tol || throw(ArgumentError(
+            "open_outlet requires a vanishing correction potential on the upper edge."
+        ))
+    end
+    u_ref = Float64(boundary_value(bcs.U.top, 1))
+    for i in 1:Nx
+        abs(Float64(boundary_value(bcs.U.top, i)) - u_ref) <= tol * max(1.0, abs(u_ref)) || throw(ArgumentError(
+            "open_outlet requires a tangential velocity that is constant along the upper edge."
+        ))
+    end
     return nothing
 end
 
@@ -2147,6 +2176,7 @@ function _integrate_step_structure_preserving!(
         boundary_outflow,
         change - production_realized + boundary_outflow,
         maximum_divergence_residual,
+        maximum(hypot.(sp.psi_p_n, sp.psi_q_n)),
     )
 end
 

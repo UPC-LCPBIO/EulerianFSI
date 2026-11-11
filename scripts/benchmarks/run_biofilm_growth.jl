@@ -17,7 +17,10 @@
 # Usage:
 #   julia --project=. scripts/benchmarks/run_biofilm_growth.jl \
 #         [--scheme=sp|ftac] [--N=32] [--T=4] [--dt=...] [--open-outlet=true|false] \
-#         [--solver=iterative|direct] [--output-root=...]
+#         [--solver=iterative|direct] [--max-rejections=30] [--output-root=...]
+#
+# The diagnostics written up to a failure are kept, and a failed simulation
+# exits with status 1.
 
 using LinearAlgebra
 using Printf
@@ -32,6 +35,7 @@ Base.@kwdef mutable struct GrowthConfig
     dt::Float64 = NaN                  # default 0.1/N
     scheme::Symbol = :sp
     open_outlet::Bool = true           # :sp only
+    max_rejections::Int = 30           # :sp only
     radius::Float64 = 0.3
     g_max::Float64 = 0.4
     K_growth::Float64 = 0.5
@@ -64,6 +68,8 @@ function parse_args!(cfg::GrowthConfig, args)
             cfg.g_max = parse(Float64, value)
         elseif key == "--elastic-modulus"
             cfg.elastic_modulus = parse(Float64, value)
+        elseif key == "--max-rejections"
+            cfg.max_rejections = parse(Int, value)
         elseif key == "--solver"
             cfg.solver = Symbol(lowercase(value))
         elseif key == "--output-root"
@@ -110,7 +116,7 @@ function run_benchmark(cfg::GrowthConfig)
         phase_field_method=PirozzoliUWCDIPhaseField(1.0),
     )
     scheme = cfg.scheme === :sp ?
-        StructurePreservingSSPIMEX2(open_outlet=cfg.open_outlet) :
+        StructurePreservingSSPIMEX2(open_outlet=cfg.open_outlet, max_rejections=cfg.max_rejections) :
         FourStageIMEXFractionalStep()
     linear_solvers = cfg.solver === :direct ?
         LinearSolverOptions(velocity_method=:direct, resource_method=:direct) :
@@ -145,13 +151,13 @@ function run_benchmark(cfg::GrowthConfig)
     mass0 = cell_integral(state.phi, metrics)
     t = 0.0
     step = 0
-    worst = (det=0.0, min_eig=Inf, phi_min=Inf, phi_max=-Inf, div=0.0, defect=0.0)
+    worst = (det=0.0, min_eig=Inf, phi_min=Inf, phi_max=-Inf, div=0.0, defect=0.0, r_max=0.0)
     status = "completed"
     wall0 = time()
     io = open(joinpath(output_dir, "steps.csv"), "w")
     println(io, "step,time,dt,rejections,min_phi,max_phi,max_abs_det_minus_1,min_sigma_eigenvalue,non_spd_cells," *
                 "max_divergence_residual,biomass,biomass_change,biomass_production_realized,biomass_boundary_outflow," *
-                "biomass_balance_defect,transport_cfl,outlet_flux,min_resource")
+                "biomass_balance_defect,transport_cfl,outlet_flux,min_resource,max_log_tensor_norm")
     try
         while t < cfg.T - 1e-12
             dt = min(dt0, cfg.T - t)
@@ -164,6 +170,7 @@ function run_benchmark(cfg::GrowthConfig)
                 defect = report.biomass_balance_defect
                 cfl = report.transport_cfl
                 divergence_residual = report.maximum_divergence_residual
+                r_max = report.maximum_log_tensor_norm
             else
                 report = integrate_step!(state, t, dt, context, work)
                 rejections = 0
@@ -171,6 +178,7 @@ function run_benchmark(cfg::GrowthConfig)
                 production = outflow = defect = NaN
                 cfl = transport_cfl_number(state.U, state.V, dt, metrics)
                 divergence_residual = report.maximum_projection_constraint_linf
+                r_max = NaN
             end
             t += dt
             step += 1
@@ -181,17 +189,18 @@ function run_benchmark(cfg::GrowthConfig)
                 phi_max=max(worst.phi_max, report.maximum_phi),
                 div=max(worst.div, divergence_residual),
                 defect=isnan(defect) ? worst.defect : max(worst.defect, abs(defect)),
+                r_max=isnan(r_max) ? worst.r_max : max(worst.r_max, r_max),
             )
             outlet_flux = sum(state.V[i, N + 1] * metrics.dx_c[i] for i in 1:N)
-            @printf(io, "%d,%.10e,%.10e,%d,%.16e,%.16e,%.6e,%.6e,%d,%.6e,%.16e,%.16e,%.16e,%.16e,%.6e,%.6e,%.16e,%.6e\n",
+            @printf(io, "%d,%.10e,%.10e,%d,%.16e,%.16e,%.6e,%.6e,%d,%.6e,%.16e,%.16e,%.16e,%.16e,%.6e,%.6e,%.16e,%.6e,%.6e\n",
                 step, t, dt, rejections, report.minimum_phi, report.maximum_phi,
                 report.maximum_abs_sigma_determinant_error, report.minimum_sigma_eigenvalue, report.non_spd_cells,
                 divergence_residual, cell_integral(state.phi, metrics), change, production, outflow, defect, cfl,
-                outlet_flux, report.minimum_resource)
+                outlet_flux, report.minimum_resource, r_max)
         end
     catch err
         status = "failed at t = $(t): " * sprint(showerror, err)
-        println(status)
+        println(stderr, status)
     finally
         close(io)
     end
@@ -210,10 +219,18 @@ function run_benchmark(cfg::GrowthConfig)
         println(s, "max_abs_det_minus_1 = $(worst.det)\nmin_sigma_eigenvalue = $(worst.min_eig)")
         println(s, "min_phi = $(worst.phi_min)\nmax_phi = $(worst.phi_max)")
         println(s, "max_divergence_residual = $(worst.div)")
-        cfg.scheme === :sp && println(s, "max_step_biomass_balance_defect = $(worst.defect)")
+        if cfg.scheme === :sp
+            println(s, "max_step_biomass_balance_defect = $(worst.defect)")
+            println(s, "max_log_tensor_norm = $(worst.r_max)")
+        end
     end
     print(read(joinpath(output_dir, "summary.txt"), String))
-    return status
+    return status == "completed"
 end
 
-run_benchmark(parse_args!(GrowthConfig(), ARGS))
+"""Run the benchmark and return the process exit status: 0 on completion, 1 on failure."""
+main(args) = run_benchmark(parse_args!(GrowthConfig(), args)) ? 0 : 1
+
+if abspath(PROGRAM_FILE) == @__FILE__
+    exit(main(ARGS))
+end
