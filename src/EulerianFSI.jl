@@ -46,6 +46,7 @@ include("Capillarity.jl")
 
 include("StructuralConstitutive.jl")
 include("StructureTensor.jl")
+include("LogStructureTensor.jl")
 include("GrowthModels.jl")
 include("TransportConstitutive.jl")
 
@@ -68,6 +69,7 @@ using .PhaseFieldMethods
 using .Capillarity
 using .StructuralConstitutive
 using .StructureTensor
+using .LogStructureTensor
 using .GrowthModels
 using .TransportConstitutive
 using .TimeIntegrationIMEX
@@ -87,6 +89,7 @@ export BoundaryConditions,
        Capillarity,
        StructuralConstitutive,
        StructureTensor,
+       LogStructureTensor,
        GrowthModels,
        TransportConstitutive,
        TimeIntegrationIMEX

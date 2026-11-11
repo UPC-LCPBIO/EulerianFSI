@@ -228,3 +228,5 @@ end
 
 
 include(joinpath(@__DIR__, "growth_tests.jl"))
+
+include(joinpath(@__DIR__, "structure_preserving_tests.jl"))
