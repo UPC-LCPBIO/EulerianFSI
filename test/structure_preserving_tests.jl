@@ -147,3 +147,245 @@ end
     @test minimum(q1) >= -0.5 - 1e-12
     @test maximum(q1) <= 1.0 + 1e-12
 end
+
+# ==============================================================================
+# StructurePreservingSSPIMEX2
+# ==============================================================================
+
+@testset "UWCDI boundedness with the realized-divergence source" begin
+    # The source D_h v of the transport velocity itself keeps 0 <= phi <= 1 for
+    # an arbitrary, non-solenoidal face velocity under the transport CFL bound.
+    N = 32
+    grid, metrics, bc = box_setup(N; periodic=true)
+    model = PirozzoliUWCDIPhaseField(1.0)
+    seed = Ref(12345)
+    rnd() = (seed[] = (1103515245 * seed[] + 12345) % 2^31; seed[] / 2^31 - 0.5)
+    U = [rnd() for i in 1:(N + 1), j in 1:N]
+    U[end, :] .= U[1, :]
+    V = [rnd() for i in 1:N, j in 1:(N + 1)]
+    V[:, end] .= V[:, 1]
+    disc() = [((x - 0.5)^2 + (y - 0.5)^2 <= 0.25^2) ? 1.0 : 0.0 for x in grid.x_p, y in grid.y_p]
+    dt = 1.0 / transport_cfl_number(U, V, 1.0, metrics)
+    phi = disc()
+    lo, hi = 0.0, 1.0
+    for n in 1:200
+        phi = phi .+ dt .* phase_field_rhs(model, U, V, phi, divergence(U, V, metrics), metrics, bc)
+        lo = min(lo, minimum(phi))
+        hi = max(hi, maximum(phi))
+    end
+    @test lo >= -1e-13
+    @test hi <= 1.0 + 1e-13
+
+    # Twice the admissible step leaves the bounds.
+    phi = disc()
+    violated = false
+    for n in 1:20
+        phi = phi .+ (2dt) .* phase_field_rhs(model, U, V, phi, divergence(U, V, metrics), metrics, bc)
+        violated |= minimum(phi) < -1e-10 || maximum(phi) > 1.0 + 1e-10
+    end
+    @test violated
+end
+
+function sp_cavity(N; scheme=StructurePreservingSSPIMEX2(), smooth=false)
+    grid = generate_grid(1.0, 1.0, N, N; stretch_x=:uniform, stretch_y=:uniform)
+    metrics = build_mesh_metrics(grid; periodic_x=false, periodic_y=false)
+    wall = Dirichlet(0.0)
+    nf = BoundaryConditionSetup(Neumann(0.0), Neumann(0.0), Neumann(0.0), Neumann(0.0))
+    bcs = FSIBoundaryConditions(
+        BoundaryConditionSetup(wall, wall, wall, Dirichlet(1.0)),
+        BoundaryConditionSetup(wall, wall, wall, wall),
+        nf, nf, (xx=nf, yy=nf, xy=nf),
+    )
+    models = FSIModels(
+        viscosity=ConstantViscosity(0.01),
+        tensor_relaxation=NoRelaxation(),
+        elastic_stress=LinearInternalTensorStress(0.1),
+        phase_field_method=PirozzoliUWCDIPhaseField(1.0),
+    )
+    numerics = IMEXNumerics(
+        scheme=scheme,
+        linear_solvers=LinearSolverOptions(velocity_method=:direct),
+        structure_extension=GeometricStructureExtension(20.0, 4.0; safety_cutoff=0.0),
+        projection_reltol=1e-13,
+    )
+    context = build_imex_context(metrics, bcs, models; numerics=numerics, use_projection_amg=false)
+    work = allocate_imex_workspace(metrics)
+    phi = smooth ?
+        [0.5 * (1 + tanh((0.2 - hypot(x - 0.6, y - 0.5)) / 0.05)) for x in grid.x_p, y in grid.y_p] :
+        [((x - 0.6)^2 + (y - 0.5)^2 <= 0.2^2) ? 1.0 : 0.0 for x in grid.x_p, y in grid.y_p]
+    state = FSIState(zeros(N + 1, N), zeros(N, N + 1), phi, ones(N, N), ones(N, N), zeros(N, N))
+    make_velocity_compatible!(state, context, work)
+    return metrics, context, work, state
+end
+
+@testset "StructurePreservingSSPIMEX2: options" begin
+    scheme = StructurePreservingSSPIMEX2()
+    @test scheme.cfl_max == 1.0
+    @test scheme.extension_strain_weight == 1.0
+    @test IMEXNumerics().scheme isa FourStageIMEXFractionalStep
+    @test_throws ArgumentError StructurePreservingSSPIMEX2(cfl_max=1.5)
+    @test_throws ArgumentError StructurePreservingSSPIMEX2(max_rejections=-1)
+    @test_throws ArgumentError StructurePreservingSSPIMEX2(extension_strain_weight=-1.0)
+end
+
+@testset "StructurePreservingSSPIMEX2: lid-driven cavity invariants" begin
+    N = 24
+    metrics, context, work, state = sp_cavity(N)
+    mass0 = sum(state.phi[i, j] * metrics.dx_c[i] * metrics.dy_c[j] for i in 1:N, j in 1:N)
+    for n in 1:30
+        report = integrate_step!(state, (n - 1) * 0.01, 0.01, context, work)
+        @test report isa StructurePreservingStepReport
+        @test report.non_spd_cells == 0
+        @test report.maximum_abs_sigma_determinant_error <= 1e-12
+        @test report.minimum_phi >= -10 * eps(Float64)
+        @test report.maximum_phi <= 1.0 + 10 * eps(Float64)
+        @test report.maximum_divergence_residual <= 1e-9
+        @test abs(report.biomass_balance_defect) <= 1e-13
+        @test report.transport_cfl <= 1.0
+    end
+    mass = sum(state.phi[i, j] * metrics.dx_c[i] * metrics.dy_c[j] for i in 1:N, j in 1:N)
+    @test abs(mass - mass0) <= 1e-8 * mass0
+end
+
+@testset "StructurePreservingSSPIMEX2: rejection and pressure history" begin
+    N = 16
+    metrics, context, work, state = sp_cavity(N)
+    sp = work.structure_preserving
+    @test sp.dt_history == 0.0
+    integrate_step!(state, 0.0, 0.01, context, work)
+    @test sp.dt_history == 0.01
+    @test sp.potential_history == sp.stage_potential[3]
+    history = copy(sp.potential_history)
+
+    # A rejected step leaves the state and the history unchanged.
+    sA = deepcopy(state)
+    wA = deepcopy(work)
+    dt_bad = 10.0 / transport_cfl_number(sA.U, sA.V, 1.0, metrics)
+    @test_throws InadmissibleTimeStep integrate_step!(sA, 0.01, dt_bad, context, wA)
+    for name in fieldnames(FSIState)
+        @test getfield(sA, name) == getfield(state, name)
+    end
+    @test wA.structure_preserving.potential_history == history
+    @test wA.structure_preserving.dt_history == 0.01
+
+    # The accepted retry equals a direct step of the accepted size.
+    report, dt_taken, rejections = integrate_step_admissible!(sA, 0.01, dt_bad, context, wA)
+    @test rejections >= 1
+    @test dt_taken < dt_bad
+    @test report.transport_cfl <= 1.0
+    @test wA.structure_preserving.dt_history == dt_taken
+    sB = deepcopy(state)
+    wB = deepcopy(work)
+    integrate_step!(sB, 0.01, dt_taken, context, wB)
+    for name in fieldnames(FSIState)
+        @test getfield(sA, name) == getfield(sB, name)
+    end
+    @test wA.structure_preserving.potential_history == wB.structure_preserving.potential_history
+
+    reset_pressure_history!(wA)
+    @test wA.structure_preserving.dt_history == 0.0
+    @test all(iszero, wA.structure_preserving.potential_history)
+    sB.U[2:(end - 1), :] .+= 1e-3 .* [sin(i + 3j) for i in 2:N, j in 1:N]
+    make_velocity_compatible!(sB, context, wB)
+    @test wB.structure_preserving.dt_history == 0.0
+end
+
+@testset "StructurePreservingSSPIMEX2: unsupported closures are refused" begin
+    N = 8
+    grid = generate_grid(1.0, 1.0, N, N; stretch_x=:uniform, stretch_y=:uniform)
+    metrics = build_mesh_metrics(grid; periodic_x=true, periodic_y=true)
+    bc = BoundaryConditionSetup(Periodic(), Periodic(), Periodic(), Periodic())
+    bcs = FSIBoundaryConditions(bc, bc, bc, bc, (xx=bc, yy=bc, xy=bc))
+    state = FSIState(zeros(N + 1, N), zeros(N, N + 1), fill(0.5, N, N), ones(N, N), ones(N, N), zeros(N, N))
+    numerics = IMEXNumerics(scheme=StructurePreservingSSPIMEX2())
+    viscous = ConstantViscosity(0.01)
+    uwcdi = PirozzoliUWCDIPhaseField(1.0)
+    for models in (
+        FSIModels(viscosity=viscous, tensor_relaxation=MaxwellRelaxation(1.0), phase_field_method=uwcdi),
+        FSIModels(viscosity=viscous, phase_field_method=CurrentCDIPhaseField(4.0, 0.1)),
+        FSIModels(phase_field_method=uwcdi),
+    )
+        context = build_imex_context(metrics, bcs, models; numerics=numerics, use_projection_amg=false)
+        @test_throws ArgumentError integrate_step!(deepcopy(state), 0.0, 1e-3, context, allocate_imex_workspace(metrics))
+    end
+    numerics = IMEXNumerics(scheme=StructurePreservingSSPIMEX2(), structure_extension=IdentityOutsideStructure(1e-6))
+    context = build_imex_context(metrics, bcs, FSIModels(viscosity=viscous, phase_field_method=uwcdi);
+                                 numerics=numerics, use_projection_amg=false)
+    @test_throws ArgumentError integrate_step!(deepcopy(state), 0.0, 1e-3, context, allocate_imex_workspace(metrics))
+end
+
+@testset "StructurePreservingSSPIMEX2: growth with open upper edge and biomass balance" begin
+    # Biofilm on a no-slip lower wall in an x-periodic channel; the correction
+    # potential vanishes on the upper edge, through which the projection
+    # supplies the outflow required by the growth source.
+    N = 16
+    grid = generate_grid(1.0, 1.0, N, N; stretch_x=:uniform, stretch_y=:uniform)
+    metrics = build_mesh_metrics(grid; periodic_x=true, periodic_y=false)
+    px = Periodic()
+    wall = Dirichlet(0.0)
+    bc_s = BoundaryConditionSetup(px, px, Neumann(0.0), Dirichlet(1.0))
+    bcs = FSIBoundaryConditions(
+        BoundaryConditionSetup(px, px, wall, wall),
+        BoundaryConditionSetup(px, px, wall, wall),
+        BoundaryConditionSetup(px, px, Neumann(0.0), Dirichlet(0.0)),
+        BoundaryConditionSetup(px, px, Neumann(0.0), Neumann(0.0)),
+        BoundaryConditionSetup(px, px, Neumann(0.0), Dirichlet(1.0)),
+        (xx=bc_s, yy=bc_s, xy=BoundaryConditionSetup(px, px, Neumann(0.0), Dirichlet(0.0))),
+    )
+    models = FSIModels(
+        growth_source=SaturatingResourceGrowth(0.5, 0.5),
+        growth_tensor=IsotropicGrowthTensor(),
+        viscosity=ConstantViscosity(0.05),
+        diffusivity=ConstantDiffusivity(0.01),
+        resource_consumption=SaturatingResourceConsumption(0.05, 0.5),
+        tensor_relaxation=NoRelaxation(),
+        elastic_stress=LinearInternalTensorStress(0.5),
+        phase_field_method=PirozzoliUWCDIPhaseField(1.0),
+    )
+    numerics = IMEXNumerics(
+        scheme=StructurePreservingSSPIMEX2(),
+        linear_solvers=LinearSolverOptions(velocity_method=:direct, resource_method=:direct),
+        structure_extension=GeometricStructureExtension(20.0, 4.0; safety_cutoff=0.0),
+        projection_reltol=1e-12,
+    )
+    context = build_imex_context(metrics, bcs, models; numerics=numerics, use_projection_amg=false)
+    work = allocate_imex_workspace(metrics)
+    phi = [((x - 0.5)^2 + y^2 <= 0.3^2) ? 1.0 : 0.0 for x in grid.x_p, y in grid.y_p]
+    state = FSIState(zeros(N + 1, N), zeros(N, N + 1), phi, ones(N, N), ones(N, N), ones(N, N), zeros(N, N))
+    make_velocity_compatible!(state, context, work)
+    mass0 = sum(state.phi[i, j] * metrics.dx_c[i] * metrics.dy_c[j] for i in 1:N, j in 1:N)
+    ledger = 0.0
+    t = 0.0
+    for n in 1:20
+        report, dt_taken, _ = integrate_step_admissible!(state, t, 0.01, context, work)
+        t += dt_taken
+        ledger += report.biomass_production_realized - report.biomass_boundary_outflow
+        @test abs(report.biomass_balance_defect) <= 1e-13
+        @test report.maximum_abs_sigma_determinant_error <= 1e-12
+        @test report.non_spd_cells == 0
+        @test report.minimum_phi >= -10 * eps(Float64)
+        @test report.maximum_phi <= 1.0 + 10 * eps(Float64)
+        @test report.maximum_divergence_residual <= 1e-9
+    end
+    mass = sum(state.phi[i, j] * metrics.dx_c[i] * metrics.dy_c[j] for i in 1:N, j in 1:N)
+    @test mass > mass0
+    @test abs((mass - mass0) - ledger) <= 1e-12 * max(1.0, mass0)
+end
+
+@testset "StructurePreservingSSPIMEX2: second-order temporal self-convergence" begin
+    # Lid-driven cavity with a smooth elastic disc; successive differences of
+    # solutions with dt = T/n, n = 10, 20, 40, 80, on a fixed mesh.
+    function solve(n; T=0.2)
+        _, context, work, state = sp_cavity(16; smooth=true)
+        dt = T / n
+        for k in 1:n
+            integrate_step!(state, (k - 1) * dt, dt, context, work)
+        end
+        return state
+    end
+    solutions = [solve(n) for n in (10, 20, 40, 80)]
+    for name in (:U, :phi, :sigma_xy)
+        e = [maximum(abs, getfield(solutions[k], name) .- getfield(solutions[k + 1], name)) for k in 1:3]
+        @test all(log2.(e[1:2] ./ e[2:3]) .> 1.85)
+    end
+end

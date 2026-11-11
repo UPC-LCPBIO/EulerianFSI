@@ -149,13 +149,19 @@ export Periodic,
        FSIModels,
        LinearSolverOptions,
        FourStageIMEXFractionalStep,
+       StructurePreservingSSPIMEX2,
+       InadmissibleTimeStep,
        IMEXNumerics,
        IMEXContext,
        IMEXWorkspace,
        StepReport,
+       StructurePreservingStepReport,
        build_imex_context,
        allocate_imex_workspace,
        make_velocity_compatible!,
-       integrate_step!
+       integrate_step!,
+       integrate_step_admissible!,
+       transport_cfl_number,
+       reset_pressure_history!
 
 end # module EulerianFSI

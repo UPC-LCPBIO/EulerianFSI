@@ -28,6 +28,11 @@ The explicit tableau is third order, while the implicit tableau used by the
 inherited algorithm is only second order. In addition, velocity is advanced by
 a fractional-step projection. The method is therefore documented here as a
 four-stage IMEX fractional-step scheme without claiming a global formal order.
+
+`StructurePreservingSSPIMEX2` is an alternative three-stage scheme that advances
+the structural tensor in the logarithmic representation of `LogStructureTensor`.
+It is selected through `IMEXNumerics(scheme=...)`; the four-stage scheme remains
+the default.
 """
 module TimeIntegrationIMEX
 
@@ -47,6 +52,7 @@ using ..PhaseFieldMethods
 using ..Capillarity
 using ..StructuralConstitutive
 using ..StructureTensor
+using ..LogStructureTensor
 using ..GrowthModels
 using ..TransportConstitutive
 
@@ -55,14 +61,20 @@ export FSIState,
        FSIModels,
        LinearSolverOptions,
        FourStageIMEXFractionalStep,
+       StructurePreservingSSPIMEX2,
+       InadmissibleTimeStep,
        IMEXNumerics,
        IMEXContext,
        IMEXWorkspace,
        StepReport,
+       StructurePreservingStepReport,
        build_imex_context,
        allocate_imex_workspace,
        make_velocity_compatible!,
-       integrate_step!
+       integrate_step!,
+       integrate_step_admissible!,
+       transport_cfl_number,
+       reset_pressure_history!
 
 # ==============================================================================
 # TIME TABLEAU
@@ -88,6 +100,100 @@ const A_IMPLICIT = (
 const STAGE_ABSCISSA = (0.0, 8 / 15, 2 / 3, 1.0)
 const NSTAGES = 4
 const NHISTORY = 3
+
+raw"""
+    StructurePreservingSSPIMEX2(; cfl_max=1.0, max_rejections=30, extension_strain_weight=1.0)
+
+Three-stage IMEX scheme for the coupled system with the structural tensor
+advanced as `sigma = exp(Psi)`.
+
+- Explicit part (phase field, log tensor, momentum forces, resource
+  transport): SSPRK(2,2) in Shu--Osher form,
+  `X_2 = X_n + dt E(Y_1)`, `X_3 = (X_n + X_2 + dt E(Y_2))/2`.
+- Implicit part (viscosity, resource diffusion): trapezoidal rule,
+  `A_I = [0 0 0; 1/2 1/2 0; 1/2 0 1/2]`; the scheme is stiffly accurate.
+- Velocity stages: incremental pressure correction. The viscous predictor of
+  stage `s` carries `-grad_h Q_s` with `Q_2 = (dt/dt_prev) q_3^{n-1}` and
+  `Q_3 = q_2^n`, and the projection enforces `D_h v_s = G_s`.
+- Phase field: UWCDI flux with the realized divergence `D_h v_s` of the
+  transport velocity as source.
+- Log tensor: Koren-limited conservative transport (`log_tensor_advection`)
+  and the exact log kinematics (`log_kinematic_tendency`). The geometric
+  extension `-kappa Psi` is integrated exactly by the Strang composition
+  `exp(-kappa dt/2) o SSPRK(2,2) o exp(-kappa dt/2)` with the rate
+
+\kappa = (1 - \phi)^m (\kappa_0 + \beta s),
+\qquad s = |\mathrm{dev}\,\mathrm{sym}\,L_e|,
+
+  where `kappa_0` and `m` are those of `GeometricStructureExtension` and
+  `beta = extension_strain_weight`. `beta = 0` gives the geometric rate. The
+  default `beta = 1` is an empirical choice. The `safety_cutoff` reset of
+  `GeometricStructureExtension` is not applied.
+
+Every reconstructed tensor is symmetric positive definite with
+`det(sigma) = 1`. A step is admissible when every transport stage satisfies
+`transport_cfl_number <= cfl_max`; otherwise `integrate_step!` throws
+`InadmissibleTimeStep` without modifying the state, and
+`integrate_step_admissible!` retries with `dt/2` up to `max_rejections` times.
+
+Supported closures: `PirozzoliUWCDIPhaseField`, `NoRelaxation`, an active
+viscosity model, and `NoStructureExtension` or `GeometricStructureExtension`.
+The pressure history is reset by `reset_pressure_history!`.
+"""
+struct StructurePreservingSSPIMEX2
+    cfl_max::Float64
+    max_rejections::Int
+    extension_strain_weight::Float64
+
+    function StructurePreservingSSPIMEX2(;
+        cfl_max::Real = 1.0,
+        max_rejections::Integer = 30,
+        extension_strain_weight::Real = 1.0,
+    )
+        0.0 < cfl_max <= 1.0 || throw(ArgumentError("cfl_max must lie in (0, 1]."))
+        max_rejections >= 0 || throw(ArgumentError("max_rejections must be non-negative."))
+        (isfinite(extension_strain_weight) && extension_strain_weight >= 0) || throw(ArgumentError(
+            "extension_strain_weight must be finite and non-negative."
+        ))
+        return new(Float64(cfl_max), Int(max_rejections), Float64(extension_strain_weight))
+    end
+end
+
+const SP_A_EXPLICIT = (
+    (0.0, 0.0, 0.0),
+    (1.0, 0.0, 0.0),
+    (0.5, 0.5, 0.0),
+)
+
+const SP_A_IMPLICIT = (
+    (0.0, 0.0, 0.0),
+    (0.5, 0.5, 0.0),
+    (0.5, 0.0, 0.5),
+)
+
+const SP_STAGE_ABSCISSA = (0.0, 1.0, 1.0)
+const SP_WEIGHTS = (0.5, 0.5)
+const SP_NSTAGES = 3
+const SP_NHISTORY = 2
+
+"""
+    InadmissibleTimeStep(stage, cfl, limit, reason)
+
+Thrown by `StructurePreservingSSPIMEX2` when a stage violates its admissibility
+condition. The state passed to `integrate_step!` is left unchanged.
+"""
+struct InadmissibleTimeStep <: Exception
+    stage::Int
+    cfl::Float64
+    limit::Float64
+    reason::String
+end
+
+Base.showerror(io::IO, e::InadmissibleTimeStep) = print(
+    io,
+    "InadmissibleTimeStep at stage $(e.stage): ", e.reason,
+    " (transport CFL number = ", e.cfl, ", admissible limit = ", e.limit, ")",
+)
 
 # ==============================================================================
 # PUBLIC DATA STRUCTURES
@@ -330,6 +436,57 @@ end
 # WORKSPACE
 # ==============================================================================
 
+"""Log-tensor state and pressure history of `StructurePreservingSSPIMEX2`."""
+mutable struct StructurePreservingWorkspace
+    psi_p_n::Matrix{Float64}
+    psi_q_n::Matrix{Float64}
+    psi_p_stage::Matrix{Float64}
+    psi_q_stage::Matrix{Float64}
+    E_psi_p::Vector{Matrix{Float64}}
+    E_psi_q::Vector{Matrix{Float64}}
+    relaxed_p_n::Matrix{Float64}
+    relaxed_q_n::Matrix{Float64}
+    stretching_rate::Vector{Matrix{Float64}}
+    divergence::Matrix{Float64}
+
+    # Tensor last written by the scheme; Psi is reused while the state matches it.
+    sigma_xx_last::Matrix{Float64}
+    sigma_yy_last::Matrix{Float64}
+    sigma_xy_last::Matrix{Float64}
+    psi_valid::Bool
+
+    # Total potential of the last stage of the last accepted step.
+    potential_history::Matrix{Float64}
+    dt_history::Float64
+    stage_potential::Vector{Matrix{Float64}}
+    potential_guess::Matrix{Float64}
+    gradient_operators::Any
+end
+
+function StructurePreservingWorkspace(Nx::Int, Ny::Int)
+    return StructurePreservingWorkspace(
+        zeros(Nx, Ny),
+        zeros(Nx, Ny),
+        zeros(Nx, Ny),
+        zeros(Nx, Ny),
+        [zeros(Nx, Ny) for _ in 1:SP_NHISTORY],
+        [zeros(Nx, Ny) for _ in 1:SP_NHISTORY],
+        zeros(Nx, Ny),
+        zeros(Nx, Ny),
+        [zeros(Nx, Ny) for _ in 1:SP_NHISTORY],
+        zeros(Nx, Ny),
+        zeros(Nx, Ny),
+        zeros(Nx, Ny),
+        zeros(Nx, Ny),
+        false,
+        zeros(Nx, Ny),
+        0.0,
+        [zeros(Nx, Ny) for _ in 1:SP_NSTAGES],
+        zeros(Nx, Ny),
+        nothing,
+    )
+end
+
 mutable struct IMEXWorkspace
     # Time-n base state used by every stage.
     uv_n::Vector{Float64}
@@ -384,6 +541,9 @@ mutable struct IMEXWorkspace
 
     # Projection correction warm start.
     correction::Matrix{Float64}
+
+    # State of StructurePreservingSSPIMEX2.
+    structure_preserving::StructurePreservingWorkspace
 end
 
 function allocate_imex_workspace(metrics::MeshMetrics)
@@ -437,6 +597,8 @@ function allocate_imex_workspace(metrics::MeshMetrics)
         zeros(Nx, Ny),
 
         zeros(Nx, Ny),
+
+        StructurePreservingWorkspace(Nx, Ny),
     )
 end
 
@@ -1107,7 +1269,8 @@ project the supplied velocity onto
 \nabla_h\cdot\mathbf{v}=G.
 
 This operation is intended for simulation initialization. The projected
-velocity is written directly into `state`.
+velocity is written directly into `state`. The pressure history of
+`StructurePreservingSSPIMEX2` is reset.
 """
 function make_velocity_compatible!(
     state::FSIState,
@@ -1129,6 +1292,7 @@ function make_velocity_compatible!(
         restart=context.numerics.projection_restart,
     )
     copyto!(work.correction, result.correction)
+    reset_pressure_history!(work)
     return result
 end
 
@@ -1158,7 +1322,8 @@ end
     integrate_step!(state, t, dt, context, workspace)
 
 Advance `state` from `t` to `t + dt` with the four-stage IMEX fractional-step
-scheme.
+scheme, or with `StructurePreservingSSPIMEX2` when that scheme is selected, in
+which case a `StructurePreservingStepReport` is returned.
 
 For stages `s > 1`, the operation order is
 
@@ -1184,6 +1349,9 @@ function integrate_step!(
     isfinite(t) || throw(ArgumentError("t must be finite."))
     isfinite(dt) || throw(ArgumentError("dt must be finite."))
     dt > 0 || throw(ArgumentError("dt must be strictly positive."))
+    if context.numerics.scheme isa StructurePreservingSSPIMEX2
+        return _integrate_step_structure_preserving!(state, Float64(t), Float64(dt), context, work)
+    end
     context.numerics.scheme isa FourStageIMEXFractionalStep || throw(ArgumentError(
         "Unsupported IMEX scheme $(typeof(context.numerics.scheme))."
     ))
@@ -1277,6 +1445,545 @@ function integrate_step!(
         sigma_diagnostics.maximum_abs_determinant_error,
         sigma_diagnostics.non_spd_count,
     )
+end
+
+# ==============================================================================
+# STRUCTURE-PRESERVING SCHEME
+# ==============================================================================
+
+"""
+    StructurePreservingStepReport
+
+Diagnostics of one accepted step of `StructurePreservingSSPIMEX2`. The first
+eight fields have the meaning of `StepReport`. With `M = sum_i phi_i |K_i|`
+and the stage weights `b = (1/2, 1/2)`:
+
+- `transport_cfl`: maximum stage transport CFL number;
+- `biomass_change`: `M^{n+1} - M^n`;
+- `biomass_production_realized`: `dt sum_s b_s sum_i phi_{s,i} (D_h v_s)_i |K_i|`;
+- `biomass_production_model`: the same sum with `G_s` instead of `D_h v_s`;
+- `biomass_boundary_outflow`: `dt sum_s b_s` times the net outward UWCDI flux
+  through the non-periodic boundary at stage `s`;
+- `biomass_balance_defect`: `change - production_realized + boundary_outflow`,
+  which vanishes up to round-off;
+- `maximum_divergence_residual`: `max_s ||D_h v_s - G_s||_inf`.
+"""
+struct StructurePreservingStepReport
+    maximum_projection_constraint_linf::Float64
+    maximum_growth_trace_error::Float64
+    minimum_phi::Float64
+    maximum_phi::Float64
+    minimum_resource::Float64
+    minimum_sigma_eigenvalue::Float64
+    maximum_abs_sigma_determinant_error::Float64
+    non_spd_cells::Int
+    transport_cfl::Float64
+    biomass_change::Float64
+    biomass_production_realized::Float64
+    biomass_production_model::Float64
+    biomass_boundary_outflow::Float64
+    biomass_balance_defect::Float64
+    maximum_divergence_residual::Float64
+end
+
+"""
+    transport_cfl_number(U, V, dt, metrics)
+
+`max_i dt [(|U_{i-1/2,j}| + |U_{i+1/2,j}|)/dx_i + (|V_{i,j-1/2}| + |V_{i,j+1/2}|)/dy_j]`.
+A forward-Euler UWCDI update with the realized-divergence source keeps
+`0 <= phi <= 1` when this number does not exceed one.
+"""
+function transport_cfl_number(U, V, dt::Real, metrics::MeshMetrics)
+    rate = 0.0
+    @inbounds for j in 1:metrics.Ny, i in 1:metrics.Nx
+        cell_rate = (abs(U[i, j]) + abs(U[i + 1, j])) / metrics.dx_c[i] +
+                    (abs(V[i, j]) + abs(V[i, j + 1])) / metrics.dy_c[j]
+        rate = max(rate, cell_rate)
+    end
+    return Float64(dt) * rate
+end
+
+"""
+    reset_pressure_history!(workspace)
+
+Discard the pressure-potential history of `StructurePreservingSSPIMEX2`, so
+that the next step starts without a stage-2 predictor. Required whenever the
+state is modified outside `integrate_step!`; `make_velocity_compatible!` calls
+it.
+"""
+function reset_pressure_history!(work::IMEXWorkspace)
+    sp = work.structure_preserving
+    sp.dt_history = 0.0
+    fill!(sp.potential_history, 0.0)
+    fill!(sp.potential_guess, 0.0)
+    return work
+end
+
+function _cell_integral(field, metrics::MeshMetrics)
+    total = 0.0
+    @inbounds for j in 1:metrics.Ny, i in 1:metrics.Nx
+        total += field[i, j] * metrics.dx_c[i] * metrics.dy_c[j]
+    end
+    return total
+end
+
+function _cell_integral_product(a, b, metrics::MeshMetrics)
+    total = 0.0
+    @inbounds for j in 1:metrics.Ny, i in 1:metrics.Nx
+        total += a[i, j] * b[i, j] * metrics.dx_c[i] * metrics.dy_c[j]
+    end
+    return total
+end
+
+"""Net outward UWCDI flux of `phi` through the non-periodic boundary."""
+function _phase_boundary_outflow(model::PirozzoliUWCDIPhaseField, U, V, phi, metrics::MeshMetrics, bc_phi)
+    fx, fy = PhaseFieldMethods._uwcdi_fluxes(model, U, V, phi, metrics, bc_phi)
+    total = 0.0
+    if !metrics.periodic_x
+        @inbounds for j in 1:metrics.Ny
+            total += (fx[metrics.Nx + 1, j] - fx[1, j]) * metrics.dy_c[j]
+        end
+    end
+    if !metrics.periodic_y
+        @inbounds for i in 1:metrics.Nx
+            total += (fy[i, metrics.Ny + 1] - fy[i, 1]) * metrics.dx_c[i]
+        end
+    end
+    return total
+end
+
+function _validate_structure_preserving_models(context::IMEXContext)
+    models = context.models
+    models.phase_field_method isa PirozzoliUWCDIPhaseField || throw(ArgumentError(
+        "StructurePreservingSSPIMEX2 requires PirozzoliUWCDIPhaseField; " *
+        "received $(typeof(models.phase_field_method))."
+    ))
+    models.tensor_relaxation isa NoRelaxation || throw(ArgumentError(
+        "StructurePreservingSSPIMEX2 supports NoRelaxation only: Maxwell relaxation " *
+        "does not preserve det(sigma) = 1."
+    ))
+    viscosity_active(models.viscosity) || throw(ArgumentError(
+        "StructurePreservingSSPIMEX2 requires an active viscosity model."
+    ))
+    context.numerics.structure_extension isa Union{NoStructureExtension,GeometricStructureExtension} ||
+        throw(ArgumentError(
+            "StructurePreservingSSPIMEX2 supports NoStructureExtension and GeometricStructureExtension only."
+        ))
+    return nothing
+end
+
+"""Extension rate `(1 - phi)^m (kappa_0 + beta s)`."""
+@inline _extension_rate(::NoStructureExtension, beta::Float64, phi::Float64, stretching::Float64) = 0.0
+
+@inline function _extension_rate(model::GeometricStructureExtension, beta::Float64, phi::Float64, stretching::Float64)
+    weight = (1.0 - clamp(phi, 0.0, 1.0))^model.exponent
+    return weight * (model.max_rate + beta * stretching)
+end
+
+function _sp_load_psi!(sp::StructurePreservingWorkspace, state::FSIState)
+    if sp.psi_valid &&
+       state.sigma_xx == sp.sigma_xx_last &&
+       state.sigma_yy == sp.sigma_yy_last &&
+       state.sigma_xy == sp.sigma_xy_last
+        return nothing
+    end
+    psi_from_sigma!(sp.psi_p_n, sp.psi_q_n, state.sigma_xx, state.sigma_yy, state.sigma_xy)
+    return nothing
+end
+
+"""
+Log-tensor tendency of stage `s` without the extension term: Koren transport in
+the form `-div(v Psi) + Psi D_h v` and the exact log kinematics. Stage 1 also
+forms `exp(-kappa_n dt/2) Psi_n`, at which its tendency is evaluated.
+"""
+function _sp_tensor_tendency!(work::IMEXWorkspace, s::Int, dt::Float64, context::IMEXContext, bc_p, bc_q)
+    metrics = context.metrics
+    sp = work.structure_preserving
+    extension = context.numerics.structure_extension
+    beta = context.numerics.scheme.extension_strain_weight
+
+    du_dx, du_dy, dv_dx, dv_dy = velocity_gradient(
+        work.U_stage, work.V_stage, metrics, context.bcs.U, context.bcs.V,
+    )
+    Kxx = StructureTensor._as_center_field(work.Kg_xx, metrics, "Kg_xx")
+    Kxy = StructureTensor._as_center_field(work.Kg_xy, metrics, "Kg_xy")
+    Kyx = StructureTensor._as_center_field(work.Kg_yx, metrics, "Kg_yx")
+    Kyy = StructureTensor._as_center_field(work.Kg_yy, metrics, "Kg_yy")
+
+    stretching = sp.stretching_rate[s]
+    @inbounds for k in eachindex(stretching)
+        A11 = du_dx[k] - Kxx[k]
+        A12 = du_dy[k] - Kxy[k]
+        A21 = dv_dx[k] - Kyx[k]
+        A22 = dv_dy[k] - Kyy[k]
+        stretching[k] = sqrt((0.5 * (A11 - A22))^2 + (0.5 * (A12 + A21))^2)
+    end
+
+    if s == 1
+        @inbounds for k in eachindex(stretching)
+            f = exp(-0.5 * dt * _extension_rate(extension, beta, Float64(work.phi_n[k]), stretching[k]))
+            sp.relaxed_p_n[k] = f * sp.psi_p_n[k]
+            sp.relaxed_q_n[k] = f * sp.psi_q_n[k]
+        end
+        p = sp.relaxed_p_n
+        q = sp.relaxed_q_n
+    else
+        p = sp.psi_p_stage
+        q = sp.psi_q_stage
+    end
+
+    adv_p = log_tensor_advection(p, work.U_stage, work.V_stage, metrics, bc_p)
+    adv_q = log_tensor_advection(q, work.U_stage, work.V_stage, metrics, bc_q)
+    divv = sp.divergence
+    Ep = sp.E_psi_p[s]
+    Eq = sp.E_psi_q[s]
+    @inbounds for k in eachindex(p)
+        kp, kq = log_kinematic_tendency(
+            p[k], q[k],
+            du_dx[k] - Kxx[k], du_dy[k] - Kxy[k], dv_dx[k] - Kyx[k], dv_dy[k] - Kyy[k],
+        )
+        Ep[k] = adv_p[k] + p[k] * divv[k] + kp
+        Eq[k] = adv_q[k] + q[k] * divv[k] + kq
+    end
+    return nothing
+end
+
+"""
+Explicit SSPRK(2,2) stages of `phi` and `Psi` with the Strang-split extension.
+The stage-2 tensor seen by the momentum equation is
+`exp(-kappa(phi_2, s_1) dt/2) Psi_2`; the final log tensor is
+`exp(-kappa(phi_3, s_2) dt/2) Psi_3`.
+"""
+function _sp_build_explicit_stage!(work::IMEXWorkspace, s::Int, dt::Float64, context::IMEXContext)
+    sp = work.structure_preserving
+    extension = context.numerics.structure_extension
+    beta = context.numerics.scheme.extension_strain_weight
+    if s == 2
+        @. work.phi_stage = work.phi_n + dt * work.E_phi[1]
+        @. sp.psi_p_stage = sp.relaxed_p_n + dt * sp.E_psi_p[1]
+        @. sp.psi_q_stage = sp.relaxed_q_n + dt * sp.E_psi_q[1]
+        stretching = sp.stretching_rate[1]
+        p = similar(sp.psi_p_stage)
+        q = similar(sp.psi_q_stage)
+        @inbounds for k in eachindex(p)
+            f = exp(-0.5 * dt * _extension_rate(extension, beta, Float64(work.phi_stage[k]), stretching[k]))
+            p[k] = f * sp.psi_p_stage[k]
+            q[k] = f * sp.psi_q_stage[k]
+        end
+        sigma_from_psi!(work.sigma_xx_stage, work.sigma_yy_stage, work.sigma_xy_stage, p, q)
+    elseif s == 3
+        @. work.phi_stage = 0.5 * work.phi_n + 0.5 * (work.phi_stage + dt * work.E_phi[2])
+        @. sp.psi_p_stage = 0.5 * sp.relaxed_p_n + 0.5 * (sp.psi_p_stage + dt * sp.E_psi_p[2])
+        @. sp.psi_q_stage = 0.5 * sp.relaxed_q_n + 0.5 * (sp.psi_q_stage + dt * sp.E_psi_q[2])
+        stretching = sp.stretching_rate[2]
+        @inbounds for k in eachindex(stretching)
+            f = exp(-0.5 * dt * _extension_rate(extension, beta, Float64(work.phi_stage[k]), stretching[k]))
+            sp.psi_p_stage[k] *= f
+            sp.psi_q_stage[k] *= f
+        end
+        sigma_from_psi!(work.sigma_xx_stage, work.sigma_yy_stage, work.sigma_xy_stage, sp.psi_p_stage, sp.psi_q_stage)
+    else
+        throw(ArgumentError("Invalid explicit stage $s."))
+    end
+    return nothing
+end
+
+"""Gradient `G_x Q` of the projection correction space without boundary lifting."""
+function _potential_gradient(Q, work::IMEXWorkspace, context::IMEXContext)
+    sp = work.structure_preserving
+    if sp.gradient_operators === nothing
+        sp.gradient_operators = build_scalar_differential_operators(
+            context.metrics,
+            context.projection_system.bc_correction,
+        )
+    end
+    ops = sp.gradient_operators
+    metrics = context.metrics
+    gx = reshape(ops.gradient_x * vec(Q), metrics.Nx + 1, metrics.Ny)
+    gy = reshape(ops.gradient_y * vec(Q), metrics.Nx, metrics.Ny + 1)
+    return gx, gy
+end
+
+function _pressure_predictor(work::IMEXWorkspace, s::Int, dt::Float64)
+    sp = work.structure_preserving
+    if s == 2
+        sp.dt_history > 0.0 || return nothing
+        return (dt / sp.dt_history) .* sp.potential_history
+    end
+    return copy(sp.stage_potential[2])
+end
+
+raw"""
+Velocity stage `s` with incremental pressure correction:
+
+(I - \alpha L) w = r_s - G_x Q_s, \qquad v_s = w - \nabla_h \delta q_s,
+\qquad D_h v_s = G_s, \qquad q_s = Q_s + \delta q_s.
+
+Faces with prescribed velocity also receive `-G_x Q_s`, so that every face of
+`v_s` equals its value in the non-incremental scheme up to the potential. The
+projection is applied to `w + G_x Q_s` and returns the total potential `q_s`.
+"""
+function _sp_build_velocity_stage!(work::IMEXWorkspace, s::Int, dt::Float64, context::IMEXContext, viscous_operator)
+    metrics = context.metrics
+    bcs = context.bcs
+    sp = work.structure_preserving
+    Nx, Ny = metrics.Nx, metrics.Ny
+    N = Nx * Ny
+
+    copyto!(work.rhs_uv, work.uv_n)
+    for j in 1:(s - 1)
+        a_exp = Float64(SP_A_EXPLICIT[s][j])
+        a_imp = Float64(SP_A_IMPLICIT[s][j])
+        if a_exp != 0.0 || a_imp != 0.0
+            @. work.rhs_uv += dt * (a_exp * work.E_uv[j] + a_imp * work.I_uv[j])
+        end
+    end
+    alpha = dt * Float64(SP_A_IMPLICIT[s][s])
+    @. work.rhs_uv += alpha * viscous_operator.boundary
+    lhs = _shifted_identity(viscous_operator.matrix, alpha)
+    indices, values = velocity_dirichlet_data(metrics, bcs.U, bcs.V)
+
+    predictor = _pressure_predictor(work, s, dt)
+    Q = predictor === nothing ? zeros(Nx, Ny) : predictor
+    gx, gy = _potential_gradient(Q, work, context)
+    @inbounds for j in 1:Ny, i in 1:Nx
+        k = _cell_index(i, j, Nx)
+        work.rhs_uv[k] -= gx[i, j]
+        work.rhs_uv[N + k] -= gy[i, j]
+    end
+
+    lhs_bc, rhs_bc = _impose_row_dirichlet(lhs, work.rhs_uv, indices, values)
+    options = context.numerics.linear_solvers
+    _solve_linear_system!(
+        work.uv_predictor,
+        lhs_bc,
+        rhs_bc,
+        work.uv_n,
+        options,
+        options.velocity_method,
+        "velocity stage $s",
+    )
+    _inject_compact_predictor!(work.U_stage, work.V_stage, work.uv_predictor, metrics, bcs)
+
+    if !metrics.periodic_x
+        if bcs.U.left isa Dirichlet
+            @inbounds for j in 1:Ny
+                work.U_stage[1, j] -= gx[1, j]
+            end
+        end
+        @inbounds for j in 1:Ny
+            work.U_stage[Nx + 1, j] -= gx[Nx + 1, j]
+        end
+    end
+    if !metrics.periodic_y
+        if bcs.V.bottom isa Dirichlet
+            @inbounds for i in 1:Nx
+                work.V_stage[i, 1] -= gy[i, 1]
+            end
+        end
+        @inbounds for i in 1:Nx
+            work.V_stage[i, Ny + 1] -= gy[i, Ny + 1]
+        end
+    end
+
+    work.U_stage .+= gx
+    work.V_stage .+= gy
+    result = project!(
+        work.U_stage,
+        work.V_stage,
+        work.G,
+        context.projection_system,
+        metrics;
+        correction_guess=predictor === nothing ? sp.potential_guess : Q,
+        reltol=context.numerics.projection_reltol,
+        maxiter=context.numerics.projection_maxiter,
+        restart=context.numerics.projection_restart,
+    )
+    copyto!(sp.stage_potential[s], result.correction)
+    copyto!(sp.potential_guess, result.correction)
+    _extract_compact_velocity!(work.uv_stage, work.U_stage, work.V_stage, metrics)
+    return result
+end
+
+function _sp_check_admissible(work::IMEXWorkspace, s::Int, dt::Float64, context::IMEXContext)
+    limit = context.numerics.scheme.cfl_max
+    cfl = transport_cfl_number(work.U_stage, work.V_stage, dt, context.metrics)
+    cfl <= limit || throw(InadmissibleTimeStep(
+        s, cfl, limit, "stage velocity violates the transport CFL condition",
+    ))
+    return cfl
+end
+
+function _integrate_step_structure_preserving!(
+    state::FSIState,
+    t_f::Float64,
+    dt_f::Float64,
+    context::IMEXContext,
+    work::IMEXWorkspace,
+)
+    _validate_structure_preserving_models(context)
+    metrics = context.metrics
+    bcs = context.bcs
+    models = context.models
+    scheme = context.numerics.scheme
+    sp = work.structure_preserving
+    bc_p, bc_q = psi_boundary_conditions(bcs.sigma, metrics)
+
+    _copy_time_n_state!(work, state, context)
+    _sp_load_psi!(sp, state)
+
+    mass_n = _cell_integral(work.phi_n, metrics)
+    production_realized = 0.0
+    production_model = 0.0
+    boundary_outflow = 0.0
+    maximum_projection_constraint_linf = 0.0
+    maximum_growth_trace_error = 0.0
+    maximum_divergence_residual = 0.0
+    maximum_cfl = 0.0
+
+    for s in 1:SP_NSTAGES
+        if s == 1
+            _set_stage_one!(work, state)
+            copyto!(sp.psi_p_stage, sp.psi_p_n)
+            copyto!(sp.psi_q_stage, sp.psi_q_n)
+            sigma_from_psi!(work.sigma_xx_stage, work.sigma_yy_stage, work.sigma_xy_stage, sp.psi_p_stage, sp.psi_q_stage)
+        else
+            _sp_build_explicit_stage!(work, s, dt_f, context)
+        end
+
+        diffusion_operator = _build_diffusion_operator!(work, context)
+        if s > 1
+            _build_resource_stage!(
+                work, s, dt_f, context, diffusion_operator;
+                explicit_tableau=SP_A_EXPLICIT,
+                implicit_tableau=SP_A_IMPLICIT,
+            )
+        end
+        trace_error = _evaluate_growth!(work, context)
+        maximum_growth_trace_error = max(maximum_growth_trace_error, trace_error)
+        viscous_operator = _build_viscous_operator!(work, context)
+
+        if s == 1
+            _extract_compact_velocity!(work.uv_stage, work.U_stage, work.V_stage, metrics)
+            constraint_linf = _stage_one_constraint_linf(work, context)
+            _check_stage_one_constraint!(constraint_linf, work, context)
+            maximum_projection_constraint_linf = max(maximum_projection_constraint_linf, constraint_linf)
+        else
+            projection_result = _sp_build_velocity_stage!(work, s, dt_f, context, viscous_operator)
+            maximum_projection_constraint_linf = max(
+                maximum_projection_constraint_linf,
+                projection_result.constraint_linf,
+            )
+        end
+
+        sp.divergence .= divergence(work.U_stage, work.V_stage, metrics)
+        maximum_divergence_residual = max(maximum_divergence_residual, maximum(abs, sp.divergence .- work.G))
+
+        if s <= SP_NHISTORY
+            maximum_cfl = max(maximum_cfl, _sp_check_admissible(work, s, dt_f, context))
+            t_stage = t_f + SP_STAGE_ABSCISSA[s] * dt_f
+            _momentum_explicit_tendency!(work, s, t_stage, context)
+
+            work.E_phi[s] .= phase_field_rhs(
+                models.phase_field_method,
+                work.U_stage,
+                work.V_stage,
+                work.phi_stage,
+                sp.divergence,
+                metrics,
+                bcs.phi,
+            )
+            weight = SP_WEIGHTS[s] * dt_f
+            production_realized += weight * _cell_integral_product(work.phi_stage, sp.divergence, metrics)
+            production_model += weight * _cell_integral_product(work.phi_stage, work.G, metrics)
+            boundary_outflow += weight * _phase_boundary_outflow(
+                models.phase_field_method, work.U_stage, work.V_stage, work.phi_stage, metrics, bcs.phi,
+            )
+
+            _resource_explicit_tendency!(work, s, context)
+            _sp_tensor_tendency!(work, s, dt_f, context, bc_p, bc_q)
+            (all(isfinite, sp.E_psi_p[s]) && all(isfinite, sp.E_psi_q[s])) || throw(InadmissibleTimeStep(
+                s, maximum_cfl, scheme.cfl_max, "non-finite log-tensor tendency",
+            ))
+            _implicit_histories!(work, s, viscous_operator, diffusion_operator)
+        end
+    end
+
+    (all(isfinite, sp.psi_p_stage) && all(isfinite, sp.psi_q_stage)) || throw(InadmissibleTimeStep(
+        SP_NSTAGES, maximum_cfl, scheme.cfl_max, "non-finite log tensor",
+    ))
+
+    # The last stage is the n+1 state.
+    copyto!(state.U, work.U_stage)
+    copyto!(state.V, work.V_stage)
+    copyto!(state.phi, work.phi_stage)
+    copyto!(state.resource, work.c_stage)
+    copyto!(state.sigma_xx, work.sigma_xx_stage)
+    copyto!(state.sigma_yy, work.sigma_yy_stage)
+    copyto!(state.sigma_xy, work.sigma_xy_stage)
+
+    copyto!(sp.psi_p_n, sp.psi_p_stage)
+    copyto!(sp.psi_q_n, sp.psi_q_stage)
+    copyto!(sp.sigma_xx_last, state.sigma_xx)
+    copyto!(sp.sigma_yy_last, state.sigma_yy)
+    copyto!(sp.sigma_xy_last, state.sigma_xy)
+    sp.psi_valid = true
+    copyto!(sp.potential_history, sp.stage_potential[SP_NSTAGES])
+    sp.dt_history = dt_f
+
+    change = _cell_integral(state.phi, metrics) - mass_n
+    sigma_diagnostics = structure_tensor_diagnostics(state.sigma_xx, state.sigma_yy, state.sigma_xy)
+
+    return StructurePreservingStepReport(
+        maximum_projection_constraint_linf,
+        maximum_growth_trace_error,
+        minimum(state.phi),
+        maximum(state.phi),
+        minimum(state.resource),
+        sigma_diagnostics.minimum_eigenvalue,
+        sigma_diagnostics.maximum_abs_determinant_error,
+        sigma_diagnostics.non_spd_count,
+        maximum_cfl,
+        change,
+        production_realized,
+        production_model,
+        boundary_outflow,
+        change - production_realized + boundary_outflow,
+        maximum_divergence_residual,
+    )
+end
+
+"""
+    integrate_step_admissible!(state, t, dt, context, workspace) -> (report, dt_taken, rejections)
+
+Call `integrate_step!` and, on `InadmissibleTimeStep`, halve `dt` and retry, at
+most `scheme.max_rejections` times. Only accepted steps modify `state`. For
+schemes other than `StructurePreservingSSPIMEX2` no retry is attempted.
+"""
+function integrate_step_admissible!(
+    state::FSIState,
+    t::Real,
+    dt::Real,
+    context::IMEXContext,
+    work::IMEXWorkspace,
+)
+    scheme = context.numerics.scheme
+    max_rejections = scheme isa StructurePreservingSSPIMEX2 ? scheme.max_rejections : 0
+    trial = Float64(dt)
+    rejections = 0
+    while true
+        try
+            report = integrate_step!(state, t, trial, context, work)
+            return report, trial, rejections
+        catch err
+            if err isa InadmissibleTimeStep && rejections < max_rejections
+                rejections += 1
+                trial *= 0.5
+                continue
+            end
+            rethrow()
+        end
+    end
 end
 
 end # module TimeIntegrationIMEX
