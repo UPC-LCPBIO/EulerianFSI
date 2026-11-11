@@ -85,6 +85,58 @@ Consequently, the original sealed/periodic benchmark domains cannot simply
 be run with everywhere-positive growth. Configure an open-flow problem or a
 compatible volume source and verify the boundary treatment before use.
 
+## Structure-preserving time integration (optional)
+
+`StructurePreservingSSPIMEX2` is an alternative three-stage IMEX scheme. The
+four-stage scheme remains the default. Select it with
+
+```julia
+numerics = IMEXNumerics(
+    scheme=StructurePreservingSSPIMEX2(),
+    structure_extension=GeometricStructureExtension(20.0, 4.0),
+)
+```
+
+- The structural tensor is advanced as `σ = exp(Ψ)` with traceless `Ψ`
+  (`LogStructureTensor`), so it remains symmetric positive definite with
+  `det σ = 1`.
+- The phase field is transported by UWCDI with the realized divergence of the
+  discrete velocity as source. Under the transport CFL condition, `0 ≤ ϕ ≤ 1`
+  holds and the biomass balance closes to round-off
+  (`StructurePreservingStepReport`).
+- An inadmissible step throws `InadmissibleTimeStep` without modifying the
+  state; `integrate_step_admissible!` retries it with a halved time step.
+- The pressure is treated by incremental correction. Second-order temporal
+  convergence is verified for the lid-driven cavity and, with
+  `open_outlet=true`, for growth in an x-periodic channel with an open upper
+  edge. Without the outlet option, an open upper edge limits the velocity to
+  about first order.
+
+Restrictions:
+
+- Supported closures are `PirozzoliUWCDIPhaseField`, `NoRelaxation`, an active
+  viscosity, and `NoStructureExtension` or `GeometricStructureExtension`.
+  Other closures are refused.
+- The extension rate is `(1-ϕ)^m (κ₀ + β s)`, where `s` is the deviatoric
+  stretching rate. `β = extension_strain_weight` defaults to 1, an empirical
+  choice. `β = 0` recovers the geometric rate. The `safety_cutoff` reset is
+  not applied.
+- The Koren-limited log-tensor transport is third-order upwind-biased on
+  uniform meshes only. On stretched meshes it remains conservative, but its
+  formal accuracy is reduced.
+- `open_outlet=true` treats the upper-edge normal velocity as a momentum
+  unknown. It is implemented only for an x-periodic channel with Dirichlet
+  data for `U`, `V` and the correction potential on the upper edge, with a
+  constant tangential velocity datum there. It is not a general open-boundary
+  condition.
+
+Examples:
+
+```bash
+julia --project=. scripts/benchmarks/run_sugiyama_lid_driven_cavity.jl --N=128 --T=20 --phase-field=uwcdi --scheme=sp
+julia --project=. scripts/benchmarks/run_biofilm_growth.jl --N=64 --T=4
+```
+
 ### Tests
 
 ```bash
