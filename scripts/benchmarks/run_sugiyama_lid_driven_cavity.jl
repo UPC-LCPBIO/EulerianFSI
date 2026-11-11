@@ -81,6 +81,10 @@ Base.@kwdef mutable struct BenchmarkConfig
     sigma_extension_exponent::Float64 = 4.0
     sigma_safety_cutoff::Float64 = 1e-6
 
+    # Time integrator: `:ftac` is the four-stage IMEX fractional-step scheme
+    # (default); `:sp` is StructurePreservingSSPIMEX2, which requires UWCDI.
+    scheme::Symbol = :ftac
+
     # Time interval.
     T::Float64 = 20.0
 
@@ -181,6 +185,8 @@ function apply_command_line_overrides!(cfg::BenchmarkConfig, args)
             cfg.sigma_extension_exponent = parse(Float64, split(arg, "=", limit=2)[2])
         elseif startswith(arg, "--sigma-safety-cutoff=")
             cfg.sigma_safety_cutoff = parse(Float64, split(arg, "=", limit=2)[2])
+        elseif startswith(arg, "--scheme=")
+            cfg.scheme = Symbol(lowercase(split(arg, "=", limit=2)[2]))
         elseif startswith(arg, "--reference=")
             cfg.reference_csv = abspath(split(arg, "=", limit=2)[2])
         elseif startswith(arg, "--output-root=")
@@ -205,6 +211,10 @@ function validate_config(cfg::BenchmarkConfig)
     cfg.Pe_gamma > 0 || throw(ArgumentError("Pe_gamma must be positive."))
     cfg.phase_field in (:current_cdi, :acdi, :uwcdi) || throw(ArgumentError(
         "phase_field must be :current_cdi, :acdi, or :uwcdi."
+    ))
+    cfg.scheme in (:ftac, :sp) || throw(ArgumentError("scheme must be :ftac or :sp."))
+    (cfg.scheme === :ftac || cfg.phase_field === :uwcdi) || throw(ArgumentError(
+        "--scheme=sp requires --phase-field=uwcdi."
     ))
     cfg.acdi_epsilon_over_h > 0.5 || throw(ArgumentError(
         "acdi_epsilon_over_h must be > 0.5 for the Jain ACDI setting."
@@ -241,7 +251,9 @@ end
 # OUTPUT DIRECTORY AND REFERENCE DATA
 
 function prepare_output_directory(cfg::BenchmarkConfig, interface_info)
-    method_root = joinpath(cfg.output_root, String(cfg.phase_field))
+    method_root = cfg.scheme === :sp ?
+        joinpath(cfg.output_root, "structure_preserving", String(cfg.phase_field)) :
+        joinpath(cfg.output_root, String(cfg.phase_field))
     subgroup = nothing
     if cfg.phase_field === :uwcdi
         tags = String[]
@@ -431,7 +443,10 @@ function build_numerics(cfg::BenchmarkConfig)
         verbose=false,
     )
 
+    scheme = cfg.scheme === :sp ? StructurePreservingSSPIMEX2() : FourStageIMEXFractionalStep()
+
     return IMEXNumerics(
+        scheme=scheme,
         linear_solvers=linear_solvers,
         structure_extension=GeometricStructureExtension(
             cfg.sigma_extension_rate,
@@ -1496,6 +1511,7 @@ function write_run_parameters(
 
         println(io, "Time integration")
         println(io, "----------------")
+        println(io, "Scheme: ", cfg.scheme === :sp ? "StructurePreservingSSPIMEX2" : "FourStageIMEXFractionalStep")
         @printf(io, "Final time: %.8g\n", cfg.T)
         @printf(io, "CFL hyperbolic: %.8g\n", cfg.cfl_hyperbolic)
         @printf(io, "CFL interface compression: %.8g\n", cfg.cfl_interface_compression)
@@ -1606,6 +1622,14 @@ function run_benchmark(cfg::BenchmarkConfig)
     flow_diagnostics_io = open(flow_diagnostics_path, "w")
     numerics_diagnostics_io = open(numerics_diagnostics_path, "w")
     snapshot_index_io = open(snapshot_index_path, "w")
+
+    sp_io = cfg.scheme === :sp ? open(joinpath(output_dir, "structure_preserving_steps.csv"), "w") : nothing
+    sp_rejections_total = 0
+    if sp_io !== nothing
+        println(sp_io, "step,time,dt,rejections,transport_cfl,min_phi,max_phi,max_abs_det_minus_1," *
+                       "min_sigma_eigenvalue,max_divergence_residual,max_projection_constraint," *
+                       "biomass_balance_defect,biomass_change,biomass_production_realized,biomass_boundary_outflow")
+    end
 
     write_trajectory_header(trajectory_io)
     write_diagnostics_header(diagnostics_io)
@@ -1752,7 +1776,20 @@ function run_benchmark(cfg::BenchmarkConfig)
             if dt <= event_tol
                 t = next_event_time
             else
-                report = integrate_step!(state, t, dt, context, work)
+                if cfg.scheme === :sp
+                    # A rejected trial step is retried with dt/2; the accepted dt is returned.
+                    report, dt, rejections = integrate_step_admissible!(state, t, dt, context, work)
+                    sp_rejections_total += rejections
+                    @printf(sp_io, "%d,%.16e,%.16e,%d,%.6e,%.16e,%.16e,%.16e,%.16e,%.6e,%.6e,%.6e,%.16e,%.16e,%.6e\n",
+                        step + 1, t + dt, dt, rejections, report.transport_cfl,
+                        report.minimum_phi, report.maximum_phi,
+                        report.maximum_abs_sigma_determinant_error, report.minimum_sigma_eigenvalue,
+                        report.maximum_divergence_residual, report.maximum_projection_constraint_linf,
+                        report.biomass_balance_defect, report.biomass_change,
+                        report.biomass_production_realized, report.biomass_boundary_outflow)
+                else
+                    report = integrate_step!(state, t, dt, context, work)
+                end
                 last_report = report
                 t += dt
                 step += 1
@@ -1932,7 +1969,9 @@ function run_benchmark(cfg::BenchmarkConfig)
         close(flow_diagnostics_io)
         close(numerics_diagnostics_io)
         close(snapshot_index_io)
+        sp_io === nothing || close(sp_io)
     end
+    cfg.scheme === :sp && println("Structure-preserving scheme: rejected trial steps = $sp_rejections_total")
 
     # Composite qualitative benchmark figure.
     save_snapshot_summary(snapshot_records, cfg, grid, snapshot_dir)

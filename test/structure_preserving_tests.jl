@@ -464,3 +464,20 @@ end
     end
     @test maximum(abs, state_f.V[:, N + 1] .- state.V[:, N + 1]) > 1e-6
 end
+
+@testset "StructurePreservingSSPIMEX2: second-order temporal self-convergence with growth and open outlet" begin
+    function solve(n; T=0.1)
+        _, context, work, state = sp_channel(16; scheme=StructurePreservingSSPIMEX2(open_outlet=true))
+        make_velocity_compatible!(state, context, work)
+        dt = T / n
+        for k in 1:n
+            integrate_step!(state, (k - 1) * dt, dt, context, work)
+        end
+        return state
+    end
+    solutions = [solve(n) for n in (8, 16, 32, 64)]
+    for name in (:U, :V, :phi, :resource, :sigma_xy)
+        e = [maximum(abs, getfield(solutions[k], name) .- getfield(solutions[k + 1], name)) for k in 1:3]
+        @test all(log2.(e[1:2] ./ e[2:3]) .> 1.85)
+    end
+end
