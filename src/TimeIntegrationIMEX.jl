@@ -102,7 +102,8 @@ const NSTAGES = 4
 const NHISTORY = 3
 
 raw"""
-    StructurePreservingSSPIMEX2(; cfl_max=1.0, max_rejections=30, extension_strain_weight=1.0)
+    StructurePreservingSSPIMEX2(; cfl_max=1.0, max_rejections=30, extension_strain_weight=1.0,
+                                open_outlet=false)
 
 Three-stage IMEX scheme for the coupled system with the structural tensor
 advanced as `sigma = exp(Psi)`.
@@ -139,23 +140,35 @@ Every reconstructed tensor is symmetric positive definite with
 Supported closures: `PirozzoliUWCDIPhaseField`, `NoRelaxation`, an active
 viscosity model, and `NoStructureExtension` or `GeometricStructureExtension`.
 The pressure history is reset by `reset_pressure_history!`.
+
+`open_outlet = true` treats the normal velocity on the upper edge `Gamma` as a
+momentum unknown on the half control volume between the last cell centre and
+`Gamma`, with a prescribed tangential velocity and `q = 0` on `Gamma`. The
+normal viscous stress on `Gamma` is taken as `2 mu G`, which assumes that the
+tangential datum is constant along `Gamma` (e.g. `u = 0`); the tangential
+stress uses that datum. It is restricted to an x-periodic channel with
+Dirichlet data for `U`, `V` and the correction potential on the upper edge, and
+is refused for any other configuration. With `open_outlet = false` the upper
+edge keeps the face-velocity treatment of the four-stage scheme.
 """
 struct StructurePreservingSSPIMEX2
     cfl_max::Float64
     max_rejections::Int
     extension_strain_weight::Float64
+    open_outlet::Bool
 
     function StructurePreservingSSPIMEX2(;
         cfl_max::Real = 1.0,
         max_rejections::Integer = 30,
         extension_strain_weight::Real = 1.0,
+        open_outlet::Bool = false,
     )
         0.0 < cfl_max <= 1.0 || throw(ArgumentError("cfl_max must lie in (0, 1]."))
         max_rejections >= 0 || throw(ArgumentError("max_rejections must be non-negative."))
         (isfinite(extension_strain_weight) && extension_strain_weight >= 0) || throw(ArgumentError(
             "extension_strain_weight must be finite and non-negative."
         ))
-        return new(Float64(cfl_max), Int(max_rejections), Float64(extension_strain_weight))
+        return new(Float64(cfl_max), Int(max_rejections), Float64(extension_strain_weight), open_outlet)
     end
 end
 
@@ -461,6 +474,11 @@ mutable struct StructurePreservingWorkspace
     stage_potential::Vector{Matrix{Float64}}
     potential_guess::Matrix{Float64}
     gradient_operators::Any
+
+    # Outlet normal velocity: explicit and implicit stage histories, value at t_n.
+    outlet_explicit::Vector{Vector{Float64}}
+    outlet_implicit::Vector{Vector{Float64}}
+    outlet_velocity_n::Vector{Float64}
 end
 
 function StructurePreservingWorkspace(Nx::Int, Ny::Int)
@@ -484,6 +502,9 @@ function StructurePreservingWorkspace(Nx::Int, Ny::Int)
         [zeros(Nx, Ny) for _ in 1:SP_NSTAGES],
         zeros(Nx, Ny),
         nothing,
+        [zeros(Nx) for _ in 1:SP_NHISTORY],
+        [zeros(Nx) for _ in 1:SP_NHISTORY],
+        zeros(Nx),
     )
 end
 
@@ -1569,6 +1590,7 @@ function _validate_structure_preserving_models(context::IMEXContext)
         throw(ArgumentError(
             "StructurePreservingSSPIMEX2 supports NoStructureExtension and GeometricStructureExtension only."
         ))
+    context.numerics.scheme.open_outlet && _validate_open_outlet(context)
     return nothing
 end
 
@@ -1688,6 +1710,147 @@ function _sp_build_explicit_stage!(work::IMEXWorkspace, s::Int, dt::Float64, con
     return nothing
 end
 
+# ------------------------------------------------------------------------------
+# Open outlet: half-cell momentum of the upper-edge normal velocity
+# ------------------------------------------------------------------------------
+
+function _validate_open_outlet(context::IMEXContext)
+    metrics = context.metrics
+    bcs = context.bcs
+    (metrics.periodic_x && !metrics.periodic_y) || throw(ArgumentError(
+        "open_outlet is implemented for an x-periodic channel with an open upper edge only."
+    ))
+    (bcs.correction.top isa Dirichlet && bcs.U.top isa Dirichlet && bcs.V.top isa Dirichlet) || throw(ArgumentError(
+        "open_outlet requires Dirichlet data for the correction potential and for U and V on the upper edge."
+    ))
+    return nothing
+end
+
+raw"""
+Outlet operators of the stage. With `h = dy_f[Ny+1]/2`, the distance from the
+last cell centre to `Gamma`, the viscous tendency of `V_Gamma` is
+
+(\tau_{yy}|_\Gamma - \tau_{yy,N_y})/h + \partial_x \tau_{yx}|_\Gamma,
+\qquad \tau_{yy}|_\Gamma = 2\mu G_\Gamma,
+
+where `G_Gamma` is linearly extrapolated and the shear stress uses the
+tangential velocity datum. The tendency is returned as
+`C u + L V_Gamma + b`. `B` corrects the interior rows adjacent to `Gamma`,
+which use `V_Gamma` instead of the datum `g`.
+"""
+function _outlet_operators(work::IMEXWorkspace, context::IMEXContext)
+    metrics = context.metrics
+    bcs = context.bcs
+    Nx, Ny = metrics.Nx, metrics.Ny
+    N = Nx * Ny
+    mu = work.viscosity
+    mu_corner = interpolate_center_to_corners(mu, metrics)
+    h = metrics.dy_f[end] / 2.0
+    dyc = metrics.dy_c[Ny]
+    dyf = metrics.dy_f[Ny]
+    G = work.G
+    IB, JB, VB = Int[], Int[], Float64[]
+    IC, JC, VC = Int[], Int[], Float64[]
+    IL, JL, VL = Int[], Int[], Float64[]
+    b = zeros(Nx)
+    g = zeros(Nx)
+    @inbounds for i in 1:Nx
+        ip = i == Nx ? 1 : i + 1
+        im = i == 1 ? Nx : i - 1
+        g[i] = Float64(boundary_value(bcs.V.top, i))
+        gU_i = Float64(boundary_value(bcs.U.top, i))
+        gU_ip = Float64(boundary_value(bcs.U.top, ip))
+        muc = mu[i, Ny]
+        mki = mu_corner[i, Ny + 1]
+        mkip = mu_corner[i + 1, Ny + 1]
+        G_gamma = Ny > 1 ? G[i, Ny] + (G[i, Ny] - G[i, Ny - 1]) * h / dyf : G[i, Ny]
+
+        # Interior rows adjacent to Gamma.
+        push!(IB, N + _cell_index(i, Ny, Nx)); push!(JB, i); push!(VB, 2.0 * muc / (dyc * dyf))
+        w = mki / (metrics.dx_f[i] * dyc)
+        push!(IB, _cell_index(i, Ny, Nx)); push!(JB, i); push!(VB, w)
+        push!(IB, _cell_index(i, Ny, Nx)); push!(JB, im); push!(VB, -w)
+
+        # Normal stress.
+        push!(IL, i); push!(JL, i); push!(VL, -2.0 * muc / (dyc * h))
+        push!(IC, i); push!(JC, N + _cell_index(i, Ny, Nx)); push!(VC, 2.0 * muc / (dyc * h))
+        b[i] += 2.0 * muc * G_gamma / h
+
+        # Shear stress at the two upper corners.
+        dxc = metrics.dx_c[i]
+        push!(IC, i); push!(JC, _cell_index(ip, Ny, Nx)); push!(VC, -mkip / (h * dxc))
+        push!(IC, i); push!(JC, _cell_index(i, Ny, Nx)); push!(VC, mki / (h * dxc))
+        b[i] += (mkip * gU_ip - mki * gU_i) / (h * dxc)
+        a1 = mkip / (metrics.dx_f[i + 1] * dxc)
+        a0 = mki / (metrics.dx_f[i] * dxc)
+        push!(IL, i); push!(JL, ip); push!(VL, a1)
+        push!(IL, i); push!(JL, i); push!(VL, -a1 - a0)
+        push!(IL, i); push!(JL, im); push!(VL, a0)
+    end
+    return (
+        B=sparse(IB, JB, VB, 2N, Nx),
+        C=sparse(IC, JC, VC, Nx, 2N),
+        L=sparse(IL, JL, VL, Nx, Nx),
+        b=b,
+        g=g,
+        h=h,
+    )
+end
+
+"""
+Explicit outlet tendency of stage `s`: the forces on the upper faces of
+`force_y` minus the half-cell convection
+`(V_Gamma^2 - v_Ny^2)/h + d_x(u v)|_Gamma - G_Gamma V_Gamma`.
+"""
+function _outlet_explicit_tendency!(work::IMEXWorkspace, s::Int, context::IMEXContext, outlet)
+    metrics = context.metrics
+    Nx, Ny = metrics.Nx, metrics.Ny
+    V = work.V_stage
+    Sy = interpolate_center_to_y_faces(work.G, metrics)
+    E = work.structure_preserving.outlet_explicit[s]
+    @inbounds for i in 1:Nx
+        ip = i == Nx ? 1 : i + 1
+        im = i == 1 ? Nx : i - 1
+        vg = V[i, Ny + 1]
+        vc = metrics.wB_f2cy[Ny] * V[i, Ny] + metrics.wT_f2cy[Ny] * V[i, Ny + 1]
+        gU_i = Float64(boundary_value(context.bcs.U.top, i))
+        gU_ip = Float64(boundary_value(context.bcs.U.top, ip))
+        uv_i = gU_i * 0.5 * (V[im, Ny + 1] + vg)
+        uv_ip = gU_ip * 0.5 * (vg + V[ip, Ny + 1])
+        convection = (vg^2 - vc^2) / outlet.h + (uv_ip - uv_i) / metrics.dx_c[i] - Sy[i, Ny + 1] * vg
+        E[i] = work.force_y[i, Ny + 1] - convection
+    end
+    s == 1 && copyto!(work.structure_preserving.outlet_velocity_n, view(V, :, Ny + 1))
+    return nothing
+end
+
+function _outlet_implicit_history!(work::IMEXWorkspace, s::Int, context::IMEXContext, outlet)
+    Ny = context.metrics.Ny
+    v_gamma = Vector{Float64}(work.V_stage[:, Ny + 1])
+    work.I_uv[s] .+= outlet.B * (v_gamma .- outlet.g)
+    work.structure_preserving.outlet_implicit[s] .= outlet.C * work.uv_stage .+ outlet.L * v_gamma .+ outlet.b
+    return nothing
+end
+
+"""Stage matrix and right-hand side of the velocity unknowns extended by `V_Gamma`."""
+function _outlet_stage_system(work::IMEXWorkspace, s::Int, dt::Float64, viscous_operator, outlet)
+    sp = work.structure_preserving
+    Nx = length(outlet.g)
+    alpha = dt * Float64(SP_A_IMPLICIT[s][s])
+    lhs = _shifted_identity(viscous_operator.matrix, alpha)
+    M = [lhs (-alpha .* outlet.B); (-alpha .* outlet.C) (spdiagm(0 => ones(Nx)) - alpha .* outlet.L)]
+    rhs = copy(sp.outlet_velocity_n)
+    for j in 1:(s - 1)
+        a_exp = Float64(SP_A_EXPLICIT[s][j])
+        a_imp = Float64(SP_A_IMPLICIT[s][j])
+        if a_exp != 0.0 || a_imp != 0.0
+            @. rhs += dt * (a_exp * sp.outlet_explicit[j] + a_imp * sp.outlet_implicit[j])
+        end
+    end
+    rhs .+= alpha .* outlet.b
+    return M, rhs
+end
+
 """Gradient `G_x Q` of the projection correction space without boundary lifting."""
 function _potential_gradient(Q, work::IMEXWorkspace, context::IMEXContext)
     sp = work.structure_preserving
@@ -1722,8 +1885,16 @@ Velocity stage `s` with incremental pressure correction:
 Faces with prescribed velocity also receive `-G_x Q_s`, so that every face of
 `v_s` equals its value in the non-incremental scheme up to the potential. The
 projection is applied to `w + G_x Q_s` and returns the total potential `q_s`.
+With an open outlet, `V_Gamma` is solved together with `w`.
 """
-function _sp_build_velocity_stage!(work::IMEXWorkspace, s::Int, dt::Float64, context::IMEXContext, viscous_operator)
+function _sp_build_velocity_stage!(
+    work::IMEXWorkspace,
+    s::Int,
+    dt::Float64,
+    context::IMEXContext,
+    viscous_operator,
+    outlet,
+)
     metrics = context.metrics
     bcs = context.bcs
     sp = work.structure_preserving
@@ -1740,6 +1911,7 @@ function _sp_build_velocity_stage!(work::IMEXWorkspace, s::Int, dt::Float64, con
     end
     alpha = dt * Float64(SP_A_IMPLICIT[s][s])
     @. work.rhs_uv += alpha * viscous_operator.boundary
+    outlet === nothing || (work.rhs_uv .-= alpha .* (outlet.B * outlet.g))
     lhs = _shifted_identity(viscous_operator.matrix, alpha)
     indices, values = velocity_dirichlet_data(metrics, bcs.U, bcs.V)
 
@@ -1752,18 +1924,37 @@ function _sp_build_velocity_stage!(work::IMEXWorkspace, s::Int, dt::Float64, con
         work.rhs_uv[N + k] -= gy[i, j]
     end
 
-    lhs_bc, rhs_bc = _impose_row_dirichlet(lhs, work.rhs_uv, indices, values)
     options = context.numerics.linear_solvers
-    _solve_linear_system!(
-        work.uv_predictor,
-        lhs_bc,
-        rhs_bc,
-        work.uv_n,
-        options,
-        options.velocity_method,
-        "velocity stage $s",
-    )
-    _inject_compact_predictor!(work.U_stage, work.V_stage, work.uv_predictor, metrics, bcs)
+    if outlet === nothing
+        lhs_bc, rhs_bc = _impose_row_dirichlet(lhs, work.rhs_uv, indices, values)
+        _solve_linear_system!(
+            work.uv_predictor,
+            lhs_bc,
+            rhs_bc,
+            work.uv_n,
+            options,
+            options.velocity_method,
+            "velocity stage $s",
+        )
+        _inject_compact_predictor!(work.U_stage, work.V_stage, work.uv_predictor, metrics, bcs)
+    else
+        M, rhs_gamma = _outlet_stage_system(work, s, dt, viscous_operator, outlet)
+        rhs_ext = vcat(work.rhs_uv, rhs_gamma .- view(gy, :, Ny + 1))
+        M_bc, rhs_bc = _impose_row_dirichlet(M, rhs_ext, indices, values)
+        x = zeros(2N + Nx)
+        _solve_linear_system!(
+            x,
+            M_bc,
+            rhs_bc,
+            vcat(work.uv_n, sp.outlet_velocity_n),
+            options,
+            options.velocity_method,
+            "velocity stage $s",
+        )
+        copyto!(work.uv_predictor, view(x, 1:(2N)))
+        _inject_compact_predictor!(work.U_stage, work.V_stage, work.uv_predictor, metrics, bcs)
+        work.V_stage[:, Ny + 1] .= view(x, (2N + 1):(2N + Nx))
+    end
 
     if !metrics.periodic_x
         if bcs.U.left isa Dirichlet
@@ -1781,8 +1972,11 @@ function _sp_build_velocity_stage!(work::IMEXWorkspace, s::Int, dt::Float64, con
                 work.V_stage[i, 1] -= gy[i, 1]
             end
         end
-        @inbounds for i in 1:Nx
-            work.V_stage[i, Ny + 1] -= gy[i, Ny + 1]
+        # An outlet V_Gamma is an unknown that already carries -G_x Q.
+        if outlet === nothing
+            @inbounds for i in 1:Nx
+                work.V_stage[i, Ny + 1] -= gy[i, Ny + 1]
+            end
         end
     end
 
@@ -1862,6 +2056,7 @@ function _integrate_step_structure_preserving!(
         trace_error = _evaluate_growth!(work, context)
         maximum_growth_trace_error = max(maximum_growth_trace_error, trace_error)
         viscous_operator = _build_viscous_operator!(work, context)
+        outlet = scheme.open_outlet ? _outlet_operators(work, context) : nothing
 
         if s == 1
             _extract_compact_velocity!(work.uv_stage, work.U_stage, work.V_stage, metrics)
@@ -1869,7 +2064,7 @@ function _integrate_step_structure_preserving!(
             _check_stage_one_constraint!(constraint_linf, work, context)
             maximum_projection_constraint_linf = max(maximum_projection_constraint_linf, constraint_linf)
         else
-            projection_result = _sp_build_velocity_stage!(work, s, dt_f, context, viscous_operator)
+            projection_result = _sp_build_velocity_stage!(work, s, dt_f, context, viscous_operator, outlet)
             maximum_projection_constraint_linf = max(
                 maximum_projection_constraint_linf,
                 projection_result.constraint_linf,
@@ -1883,6 +2078,7 @@ function _integrate_step_structure_preserving!(
             maximum_cfl = max(maximum_cfl, _sp_check_admissible(work, s, dt_f, context))
             t_stage = t_f + SP_STAGE_ABSCISSA[s] * dt_f
             _momentum_explicit_tendency!(work, s, t_stage, context)
+            outlet === nothing || _outlet_explicit_tendency!(work, s, context, outlet)
 
             work.E_phi[s] .= phase_field_rhs(
                 models.phase_field_method,
@@ -1906,6 +2102,7 @@ function _integrate_step_structure_preserving!(
                 s, maximum_cfl, scheme.cfl_max, "non-finite log-tensor tendency",
             ))
             _implicit_histories!(work, s, viscous_operator, diffusion_operator)
+            outlet === nothing || _outlet_implicit_history!(work, s, context, outlet)
         end
     end
 

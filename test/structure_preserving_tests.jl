@@ -222,6 +222,7 @@ end
     scheme = StructurePreservingSSPIMEX2()
     @test scheme.cfl_max == 1.0
     @test scheme.extension_strain_weight == 1.0
+    @test !scheme.open_outlet
     @test IMEXNumerics().scheme isa FourStageIMEXFractionalStep
     @test_throws ArgumentError StructurePreservingSSPIMEX2(cfl_max=1.5)
     @test_throws ArgumentError StructurePreservingSSPIMEX2(max_rejections=-1)
@@ -388,4 +389,78 @@ end
         e = [maximum(abs, getfield(solutions[k], name) .- getfield(solutions[k + 1], name)) for k in 1:3]
         @test all(log2.(e[1:2] ./ e[2:3]) .> 1.85)
     end
+end
+
+function sp_channel(N; scheme, correction_top=Dirichlet(0.0))
+    grid = generate_grid(1.0, 1.0, N, N; stretch_x=:uniform, stretch_y=:uniform)
+    metrics = build_mesh_metrics(grid; periodic_x=true, periodic_y=false)
+    px = Periodic()
+    wall = Dirichlet(0.0)
+    bc_s = BoundaryConditionSetup(px, px, Neumann(0.0), Dirichlet(1.0))
+    bcs = FSIBoundaryConditions(
+        BoundaryConditionSetup(px, px, wall, wall),
+        BoundaryConditionSetup(px, px, wall, wall),
+        BoundaryConditionSetup(px, px, Neumann(0.0), correction_top),
+        BoundaryConditionSetup(px, px, Neumann(0.0), Neumann(0.0)),
+        BoundaryConditionSetup(px, px, Neumann(0.0), Dirichlet(1.0)),
+        (xx=bc_s, yy=bc_s, xy=BoundaryConditionSetup(px, px, Neumann(0.0), Dirichlet(0.0))),
+    )
+    models = FSIModels(
+        growth_source=SaturatingResourceGrowth(0.4, 0.5),
+        growth_tensor=IsotropicGrowthTensor(),
+        viscosity=ConstantViscosity(0.05),
+        diffusivity=ConstantDiffusivity(0.01),
+        resource_consumption=SaturatingResourceConsumption(0.05, 0.5),
+        tensor_relaxation=NoRelaxation(),
+        elastic_stress=LinearInternalTensorStress(0.5),
+        phase_field_method=PirozzoliUWCDIPhaseField(1.0),
+    )
+    numerics = IMEXNumerics(
+        scheme=scheme,
+        linear_solvers=LinearSolverOptions(velocity_method=:direct, resource_method=:direct),
+        structure_extension=GeometricStructureExtension(20.0, 4.0; safety_cutoff=0.0),
+        projection_reltol=1e-13,
+    )
+    context = build_imex_context(metrics, bcs, models; numerics=numerics, use_projection_amg=false)
+    work = allocate_imex_workspace(metrics)
+    phi = [((x - 0.5)^2 + y^2 <= 0.3^2) ? 1.0 : 0.0 for x in grid.x_p, y in grid.y_p]
+    state = FSIState(zeros(N + 1, N), zeros(N, N + 1), phi, ones(N, N), ones(N, N), ones(N, N), zeros(N, N))
+    return metrics, context, work, state
+end
+
+@testset "StructurePreservingSSPIMEX2: open outlet" begin
+    N = 16
+    outlet = StructurePreservingSSPIMEX2(open_outlet=true)
+
+    # Configurations outside the validated geometry are refused.
+    _, context, work, state = sp_cavity(N; scheme=outlet)
+    @test_throws ArgumentError integrate_step!(state, 0.0, 0.01, context, work)
+    metrics, context, work, state = sp_channel(N; scheme=outlet, correction_top=Neumann(0.0))
+    @test_throws ArgumentError integrate_step!(state, 0.0, 0.01, context, work)
+
+    # Growing biofilm in the x-periodic channel with an open upper edge.
+    metrics, context, work, state = sp_channel(N; scheme=outlet)
+    make_velocity_compatible!(state, context, work)
+    for n in 1:10
+        report = integrate_step!(state, (n - 1) * 0.1 / N, 0.1 / N, context, work)
+        @test report.maximum_divergence_residual <= 1e-9
+        @test report.minimum_phi >= -10 * eps(Float64)
+        @test report.maximum_phi <= 1.0 + 10 * eps(Float64)
+        @test report.maximum_abs_sigma_determinant_error <= 1e-12
+        @test report.non_spd_cells == 0
+        @test abs(report.biomass_balance_defect) <= 1e-12
+    end
+    # The outflow through the upper edge balances the volumetric growth.
+    growth = sum(work.G[i, j] * metrics.dx_c[i] * metrics.dy_c[j] for i in 1:N, j in 1:N)
+    outflow = sum(state.V[i, N + 1] * metrics.dx_c[i] for i in 1:N)
+    @test outflow > 0.0
+    @test abs(outflow - growth) <= 1e-8 * growth
+
+    # The outlet changes the solution relative to the face-velocity treatment.
+    _, context_f, work_f, state_f = sp_channel(N; scheme=StructurePreservingSSPIMEX2())
+    make_velocity_compatible!(state_f, context_f, work_f)
+    for n in 1:10
+        integrate_step!(state_f, (n - 1) * 0.1 / N, 0.1 / N, context_f, work_f)
+    end
+    @test maximum(abs, state_f.V[:, N + 1] .- state.V[:, N + 1]) > 1e-6
 end
