@@ -117,6 +117,36 @@ end
     end
 end
 
+@testset "UWCDI: alpha = N is the manuscript compression alpha_h = 1/h" begin
+    # On the unit square, PirozzoliUWCDIPhaseField(N) gives every interior face
+    # the flux F = u b + |u| beta b (1 - b) with donor b and
+    # beta = (n_f . n_Kf) / alpha_h = h (n_f . n_Kf).
+    PF = EulerianFSI.PhaseFieldMethods
+    N = 8
+    grid, metrics = _channel_metrics(N)
+    h = 1 / N
+    @test all(metrics.dx_c .== h) && all(metrics.dy_c .== h)
+    model = PirozzoliUWCDIPhaseField(N)
+    U = [0.7 * sin(2pi * (i - 1) / N + 0.3) * cos(pi * grid.y_p[j]) for i in 1:(N + 1), j in 1:N]
+    U[end, :] .= U[1, :]
+    V = [j == 1 ? 0.0 : 0.6 * cos(2pi * grid.x_p[i]) * sin(pi * (j - 1) / N) for i in 1:N, j in 1:(N + 1)]
+    phi = [0.5 * (1 + tanh((0.3 - hypot(x - 0.5, y - 0.5)) / 0.1)) for x in grid.x_p, y in grid.y_p]
+    px = Periodic()
+    bc = BoundaryConditionSetup(px, px, Neumann(0.0), AdvectiveOutflow(0.0))
+    fx, fy = PF._uwcdi_fluxes(model, U, V, phi, metrics, bc)
+    nx, ny = PF._normal_components_on_faces(phi, metrics, bc, model.delta_normal)
+    flux(u, b, n) = u * b + abs(u) * (h * n) * b * (1 - b)
+    for j in 1:N, i in 2:N
+        b = U[i, j] >= 0 ? phi[i - 1, j] : phi[i, j]
+        @test fx[i, j] ≈ flux(U[i, j], b, nx[i, j]) atol=4eps()
+    end
+    for j in 2:N, i in 1:N
+        b = V[i, j] >= 0 ? phi[i, j - 1] : phi[i, j]
+        @test fy[i, j] ≈ flux(V[i, j], b, ny[i, j]) atol=4eps()
+    end
+    @test maximum(abs, nx) > 0.5 && maximum(abs, ny) > 0.5   # compression is active
+end
+
 @testset "UWCDI: Euler bounds with open-boundary inflow" begin
     # One forward-Euler value phi + dt R stays in [0, 1] for non-solenoidal
     # face velocities, inflow and outflow through the open side and inflow data
@@ -1407,17 +1437,23 @@ end
         return vcat(vec(F.R), vec(F.Jp), vec(F.Jq), F.A * mass .+ F.s, P * (F.E .+ F.Lu))
     end
     T = 0.008
-    z = vcat(vec(phi0), vec(p0), vec(q0), W .* vec(c0), v0)
-    substeps = 512
-    k = T / substeps
-    for l in 0:substeps-1
-        t = l * k
-        k1 = reduced(z, t)
-        k2 = reduced(z .+ (k / 2) .* k1, t + k / 2)
-        k3 = reduced(z .+ (k / 2) .* k2, t + k / 2)
-        k4 = reduced(z .+ k .* k3, t + k)
-        z = z .+ (k / 6) .* (k1 .+ 2 .* k2 .+ 2 .* k3 .+ k4)
+    function rk4(substeps)
+        z = vcat(vec(phi0), vec(p0), vec(q0), W .* vec(c0), v0)
+        k = T / substeps
+        for l in 0:substeps-1
+            t = l * k
+            k1 = reduced(z, t)
+            k2 = reduced(z .+ (k / 2) .* k1, t + k / 2)
+            k3 = reduced(z .+ (k / 2) .* k2, t + k / 2)
+            k4 = reduced(z .+ k .* k3, t + k)
+            z = z .+ (k / 6) .* (k1 .+ 2 .* k2 .+ 2 .* k3 .+ k4)
+        end
+        return z
     end
+    z = rk4(512)
+    # Change of the reference when its step is doubled, with the resource
+    # mass converted to concentration.
+    reference_change = maximum(abs, (rk4(256) .- z) .* vcat(ones(3m), 1 ./ W, ones(2m)))
     phi_r = reshape(z[1:m], N, N)
     p_r = reshape(z[m+1:2m], N, N)
     q_r = reshape(z[2m+1:3m], N, N)
@@ -1455,4 +1491,7 @@ end
     @test all(3.7 .< state_ratios .< 4.4)
     @test all(3.7 .< pressure_ratios .< 4.4)
     @test state_errors[3] > 1e3 * eps()                  # well above rounding
+    # The reference is converged far below the smallest error measured, so
+    # refining it does not change the errors or the ratios.
+    @test reference_change <= 1e-3 * state_errors[3]
 end
