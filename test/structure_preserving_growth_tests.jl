@@ -582,3 +582,129 @@ end
     Vwall = copy(Zv); Vwall[1, 1] = 1.0
     @test_throws ArgumentError assemble_resource_mass_operator(metrics, Z, Vwall, Dfield, zeros(N, N); inflow_top=zeros(N))
 end
+
+# ------------------------------------------------------------------------------
+# Scheme-owned open-channel boundary data
+# ------------------------------------------------------------------------------
+
+const _TI = EulerianFSI.TimeIntegrationIMEX
+
+@testset "Open-channel boundary data: validation and canonical boundary conditions" begin
+    # Defaults: p_Gamma = 0, phi_in = 0, sigma_in = I, c_in = 0, zero
+    # diffusive resource flux on both boundaries.
+    boundary = OpenChannelBoundaryData()
+    bcs = open_channel_boundary_conditions(boundary)
+    px = Periodic()
+    @test bcs.U === BoundaryConditionSetup(px, px, Dirichlet(0.0), Dirichlet(0.0))
+    @test bcs.V === BoundaryConditionSetup(px, px, Dirichlet(0.0), AdvectiveOutflow(nothing))
+    @test bcs.correction === BoundaryConditionSetup(px, px, Neumann(0.0), Dirichlet(0.0))
+    for bc in (bcs.phi, bcs.resource, bcs.sigma.xx, bcs.sigma.yy, bcs.sigma.xy)
+        @test bc === BoundaryConditionSetup(px, px, Neumann(0.0), AdvectiveOutflow(nothing))
+    end
+    dirichlet_wall = OpenChannelBoundaryData(resource_wall=Dirichlet(0.5), resource_outlet=Dirichlet(1.0))
+    @test open_channel_boundary_conditions(dirichlet_wall).resource.bottom === Dirichlet(nothing)
+    # Values owned by the boundary data cannot be evaluated elsewhere.
+    @test_throws ArgumentError EulerianFSI.BoundaryConditions.backflow_value(bcs.phi.top, 1)
+    @test_throws ArgumentError EulerianFSI.BoundaryConditions.boundary_value(
+        open_channel_boundary_conditions(dirichlet_wall).resource.bottom, 1)
+
+    # Inadmissible data are refused on construction.
+    @test_throws ArgumentError OpenChannelBoundaryData(phi_inflow=1.5)
+    @test_throws ArgumentError OpenChannelBoundaryData(phi_inflow=[0.2, -0.1])
+    @test_throws ArgumentError OpenChannelBoundaryData(resource_inflow=-1.0)
+    @test_throws ArgumentError OpenChannelBoundaryData(resource_wall=Dirichlet(-0.1))
+    @test_throws ArgumentError OpenChannelBoundaryData(resource_outlet=Neumann(0.2))
+    @test_throws ArgumentError OpenChannelBoundaryData(resource_outlet=AdvectiveOutflow(1.0))
+    @test_throws ArgumentError OpenChannelBoundaryData(outlet_pressure=NaN)
+    @test_throws ArgumentError OpenChannelBoundaryData(outlet_pressure="zero")
+    # Non-unimodular or non-SPD inflow tensors are refused, never normalized.
+    @test_throws ArgumentError OpenChannelBoundaryData(sigma_inflow=(xx=2.0, yy=1.0, xy=0.0))
+    @test_throws ArgumentError OpenChannelBoundaryData(sigma_inflow=(xx=1.0 + 1e-10, yy=1.0, xy=0.0))
+    @test_throws ArgumentError OpenChannelBoundaryData(sigma_inflow=(xx=-1.0, yy=-1.0, xy=0.0))
+    @test_throws ArgumentError OpenChannelBoundaryData(sigma_inflow=(xx=1.0, yy=1.0))
+    # Unimodular to rounding is admissible and converted in closed form.
+    s = sqrt(2.0)
+    sheared = OpenChannelBoundaryData(sigma_inflow=(xx=s, yy=s, xy=1.0))
+    N = 4
+    _, metrics = _channel_metrics(N)
+    samples = _TI._open_channel_samples(sheared, metrics, 0.0)
+    @test all(samples.psi_p_inflow .≈ 0.0)
+    @test all(samples.psi_q_inflow .≈ asinh(1.0))
+    @test all(sigma_from_psi(samples.psi_p_inflow[1], samples.psi_q_inflow[1]) .≈ (s, s, 1.0))
+end
+
+@testset "Open-channel boundary data: number, vector and callable forms" begin
+    N = 5
+    grid, metrics = _channel_metrics(N)
+    # Callable data are evaluated at the column centres, accumulated from the
+    # cell widths with the origin at x = 0.
+    x = _TI._column_centres(metrics)
+    @test x ≈ grid.x_p rtol=4 * eps(Float64)
+    t = 0.3
+    p(x, t) = sin(2pi * x) + t
+    phi(x, t) = 0.5 + 0.4 * cos(2pi * x)
+    c(x, t) = 1.0 + x * t
+    r = 0.7
+    sxx(x, t) = cosh(r) + sinh(r) * cos(2pi * x)
+    syy(x, t) = cosh(r) - sinh(r) * cos(2pi * x)
+    sxy(x, t) = sinh(r) * sin(2pi * x)
+    callable = OpenChannelBoundaryData(outlet_pressure=p, phi_inflow=phi,
+        sigma_inflow=(xx=sxx, yy=syy, xy=sxy), resource_inflow=c,
+        resource_wall=Dirichlet((x, t) -> 2 + x), resource_outlet=Dirichlet(c))
+    vector = OpenChannelBoundaryData(outlet_pressure=p.(x, t), phi_inflow=phi.(x, t),
+        sigma_inflow=(xx=sxx.(x, t), yy=syy.(x, t), xy=sxy.(x, t)), resource_inflow=c.(x, t),
+        resource_wall=Dirichlet(2 .+ x), resource_outlet=Dirichlet(c.(x, t)))
+    a = _TI._open_channel_samples(callable, metrics, t)
+    b = _TI._open_channel_samples(vector, metrics, t)
+    @test a == b
+    @test a.outlet_pressure ≈ p.(x, t) rtol=1e-14
+    @test a.psi_p_inflow ≈ r .* cos.(2pi .* x) atol=1e-12
+    @test a.psi_q_inflow ≈ r .* sin.(2pi .* x) atol=1e-12
+    constant = OpenChannelBoundaryData(outlet_pressure=0.2, phi_inflow=0.3, resource_inflow=1.5)
+    @test _TI._open_channel_samples(constant, metrics, t) ==
+          _TI._open_channel_samples(OpenChannelBoundaryData(outlet_pressure=fill(0.2, N), phi_inflow=(x, t) -> 0.3,
+                                                            resource_inflow=fill(1.5, N)), metrics, t)
+    # Callable data are validated at every evaluation.
+    late = OpenChannelBoundaryData(phi_inflow=(x, t) -> t > 1 ? 1.2 : 0.5)
+    @test _TI._open_channel_samples(late, metrics, 0.5).phi_inflow == fill(0.5, N)
+    @test_throws ArgumentError _TI._open_channel_samples(late, metrics, 2.0)
+    drift = OpenChannelBoundaryData(sigma_inflow=(xx=(x, t) -> 1.0 + t, yy=1.0, xy=0.0))
+    @test_throws ArgumentError _TI._open_channel_samples(drift, metrics, 0.1)
+    @test_throws DimensionMismatch _TI._open_channel_samples(OpenChannelBoundaryData(phi_inflow=fill(0.1, N + 1)), metrics, 0.0)
+end
+
+@testset "Open-channel boundary data: conflicting boundary conditions are refused" begin
+    boundary = OpenChannelBoundaryData(resource_wall=Dirichlet(1.0))
+    bcs = open_channel_boundary_conditions(boundary)
+    @test _TI._validate_open_channel_boundary_conditions(bcs, boundary) === nothing
+    # A hand-built copy of the canonical setup is accepted.
+    px = Periodic()
+    open = BoundaryConditionSetup(px, px, Neumann(0.0), AdvectiveOutflow(nothing))
+    manual = FSIBoundaryConditions(
+        BoundaryConditionSetup(px, px, Dirichlet(0.0), Dirichlet(0.0)),
+        BoundaryConditionSetup(px, px, Dirichlet(0.0), AdvectiveOutflow(nothing)),
+        BoundaryConditionSetup(px, px, Neumann(0.0), Dirichlet(0.0)),
+        open,
+        BoundaryConditionSetup(px, px, Dirichlet(nothing), AdvectiveOutflow(nothing)),
+        (xx=open, yy=open, xy=open),
+    )
+    @test _TI._validate_open_channel_boundary_conditions(manual, boundary) === nothing
+    # Duplicated or conflicting data are refused with the field and side.
+    conflicting = FSIBoundaryConditions(bcs.U, bcs.V, bcs.correction,
+        BoundaryConditionSetup(px, px, Neumann(0.0), AdvectiveOutflow(0.3)),
+        bcs.resource, bcs.sigma)
+    err = try
+        _TI._validate_open_channel_boundary_conditions(conflicting, boundary)
+        nothing
+    catch e
+        e
+    end
+    @test err isa ArgumentError
+    @test occursin("top boundary condition of phi", err.msg)
+    @test occursin("open_channel_boundary_conditions", err.msg)
+    neumann_wall = open_channel_boundary_conditions(OpenChannelBoundaryData())
+    @test_throws ArgumentError _TI._validate_open_channel_boundary_conditions(neumann_wall, boundary)
+    lid = FSIBoundaryConditions(BoundaryConditionSetup(px, px, Dirichlet(0.0), Dirichlet(1.0)),
+        bcs.V, bcs.correction, bcs.phi, bcs.resource, bcs.sigma)
+    @test_throws ArgumentError _TI._validate_open_channel_boundary_conditions(lid, boundary)
+end

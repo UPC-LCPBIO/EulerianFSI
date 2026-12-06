@@ -165,6 +165,8 @@ export Periodic,
        integrate_step!,
        integrate_step_admissible!,
        transport_cfl_number,
-       reset_pressure_history!
+       reset_pressure_history!,
+       OpenChannelBoundaryData,
+       open_channel_boundary_conditions
 
 end # module EulerianFSI

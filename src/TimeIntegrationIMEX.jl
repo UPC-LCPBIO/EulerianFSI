@@ -74,7 +74,9 @@ export FSIState,
        integrate_step!,
        integrate_step_admissible!,
        transport_cfl_number,
-       reset_pressure_history!
+       reset_pressure_history!,
+       OpenChannelBoundaryData,
+       open_channel_boundary_conditions
 
 # ==============================================================================
 # TIME TABLEAU
@@ -2212,5 +2214,7 @@ function integrate_step_admissible!(
         end
     end
 end
+
+include("StructurePreservingPredictorCorrector.jl")
 
 end # module TimeIntegrationIMEX
