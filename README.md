@@ -204,25 +204,53 @@ Usage notes:
   `θ`, the ranges of `ϕ` and `c`, the constraint residuals, the
   floating-point defects of the discrete balances and `r_max`.
 
-Established, for the verified configuration only, in exact arithmetic and
-with exact linear solves. This configuration is the unit square on a uniform
-`N × N` grid with `N ≥ 3`, with the closures above and `IsotropicGrowthTensor`.
+Established for the verified configuration (the unit square on a uniform
+`N × N` grid with `N ≥ 3`, the closures above and `IsotropicGrowthTensor`), in
+exact arithmetic with exact linear solves, each under its own conditions:
 
-- Unique solvability of both saddle-point systems for every `Δt`.
-- `Ψ` is finite and trace-free, so `exp(Ψ)` is symmetric positive definite
-  with unit determinant.
-- `0 ≤ ϕ ≤ 1` after every accepted step.
-- `c ≥ 0` for every `Δt`. The corrector weight `θ` exceeds `1/2` only where
-  this is needed for positivity.
-- Discrete balances of the indicator, its complement, the mixture volume and
-  the resource.
-- Fixed-grid second order in time, including the diagnostic pressure, on
-  steps with `θ = 1/2`.
+- **Elastic admissibility, unconditionally.** For finite `Ψⁿ` and finite stage
+  velocities, every stage `Ψ` is finite and trace-free for every `Δt`, so
+  `exp(Ψ)` is symmetric positive definite with unit determinant. No Courant
+  condition and no constraint `D u = G` is needed.
+- **Solvability for every `Δt`.** Both saddle-point systems are uniquely
+  solvable whenever the indicator of the viscous operator lies in `[0, 1]`.
+- **Indicator bounds, conditionally.** If `ϕⁿ ∈ [0, 1]`, the first Courant
+  test gives `ϕ̃ ∈ [0, 1]`, and the second gives `ϕⁿ⁺¹ ∈ [0, 1]`.
+- **Resource non-negativity, under the stated assumptions.** From an admissible
+  state (`0 ≤ ϕⁿ ≤ 1`, `cⁿ ≥ 0`) with non-negative data, the consumption
+  coefficient is non-negative and `c̃ ≥ 0` for every `Δt`. If the first Courant
+  test also holds and `ũ` is finite, `cⁿ⁺¹ ≥ 0`. The corrector weight `θ`
+  exceeds `1/2` only where this is needed.
+- **Discrete balances** of the indicator, its complement, the mixture volume
+  and the resource, for every step whose stage systems are solvable.
+- **Fixed-grid second order in time, conditionally.** This includes the stress
+  and the diagnostic pressure. It requires the regularity assumptions of the
+  analysis and sufficiently small steps, on which `θ = 1/2`. The constants
+  depend on `N`.
+
+The manuscript configuration uses `α = N`, i.e. `α_h = 1/h`. The structural
+properties above hold for every `α ≥ 1`, but interior consistency requires
+`1/α = O(h)`.
+
+Admissibility in floating point:
+
+- **External fields.** These are initial states and fields changed since the
+  last step. They must satisfy `0 ≤ ϕ ≤ 1` and `c ≥ 0` exactly, or an
+  `ArgumentError` is raised. Elastic tensors must be symmetric positive
+  definite and unimodular to rounding.
+- **Fields produced by the scheme.** The workspace recognizes them by bitwise
+  equality. Departures from the bounds up to `1024 ε` (relative to the
+  resource scale for `c`) are attributed to rounding, accepted unmodified and
+  reported. Larger departures raise a `DomainError`, and the step is not
+  committed. The consumption coefficient must be non-negative up to the
+  matching rounding allowance.
+- **No modification.** No field is clipped or normalized.
 
 The tests check these properties in Float64:
 - balance defects at rounding level;
 - bounds and positivity, including stiff backflow into empty cells;
-- error ratios of 4.000 for the state and for the pressure at `N = 3`.
+- error ratios of 4.000 for the state and for the pressure at `N = 3`, with a
+  reference converged to rounding.
 
 Not established or not verified:
 
@@ -232,6 +260,9 @@ Not established or not verified:
   and of the tangential viscous operator have pointwise defects of order one.
 - **Accuracy on steps with `θ > 1/2`.** These steps are first order in the
   resource.
+- **Accumulation of rounding.** It is not proved that rounding departures from
+  the bounds stay below the allowance over arbitrarily many steps. None were
+  observed in the tests.
 - **Repair of rejected steps.** It is not established whether a rejected step
   can always be repaired by a finite number of step reductions.
 - **Other configurations.** Rectangular, anisotropic or non-uniform grids,

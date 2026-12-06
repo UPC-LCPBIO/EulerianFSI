@@ -371,18 +371,50 @@ the boundary conditions must be `open_channel_boundary_conditions(boundary)`.
 
 Verified configuration. The scheme is accepted only on the unit square,
 periodic in `x`, on a uniform `N x N` grid with `N >= 3`, which is the
-configuration of its analysis. For this configuration, in exact arithmetic
-with exact solves, the following are established: unique solvability of the
-saddle-point systems for every `dt`; `Psi` finite and trace-free, so that
-`exp(Psi)` is symmetric positive definite and unimodular; `0 <= phi <= 1` for
-every accepted step (both Courant tests); `c >= 0` for every `dt`; discrete
-balances of the indicator, its complement, the mixture volume and the
-resource; and fixed-grid second-order accuracy in time, including the
-diagnostic pressure, for steps with `theta = 1/2`. In floating point these
-hold to rounding, and the computed entries of `exp(Psi)` lose relative
-accuracy as `|Psi|` grows (see `PredictorCorrectorStepReport`). Rectangular,
-anisotropic or non-uniform grids and other boundary configurations are
-representable by the operators but are not verified and are refused.
+configuration of its analysis. Rectangular, anisotropic or non-uniform grids
+and other boundary configurations are representable by the operators but are
+not verified and are refused.
+
+Established properties. They hold for the verified configuration in exact
+arithmetic with exact linear solves, each under its own conditions:
+
+- Elastic admissibility, unconditionally: for finite `Psi^n` and finite
+  stage velocities, `Psi~` and `Psi^{n+1}` are finite and trace-free for every
+  `dt`, so `exp(Psi)` is symmetric positive definite and unimodular. Neither
+  a Courant condition nor `D u = G` is required.
+- Unique solvability of the saddle-point systems for every `b >= 0` and
+  `gamma > 0`, hence for every `dt`, whenever the indicator of the viscous
+  operator lies in `[0, 1]`. The admissibility of the states entering the
+  systems relies on the Courant tests.
+- Indicator bounds, conditionally: if `phi^n` lies in `[0, 1]`, the first
+  Courant test gives `phi~` in `[0, 1]`, and the second test (with a finite
+  `u~`) gives `phi^{n+1}` in `[0, 1]`.
+- Resource non-negativity, under the assumptions of the analysis: for an
+  admissible `Y^n` (`0 <= phi^n <= 1`, `c^n >= 0`) with non-negative data, the
+  frozen consumption coefficient is non-negative and `c~ >= 0` for every `dt`;
+  if moreover `phi~` lies in `[0, 1]` (first Courant test) and `u~` is finite,
+  then `c^{n+1} >= 0`. The weight `theta` exceeds `1/2` only where this is
+  needed.
+- Discrete balances of the indicator, its complement, the mixture volume and
+  the resource for every step whose stage systems are uniquely solvable.
+- Fixed-grid second order in time, including the stress and the diagnostic
+  pressure, under the regularity assumptions of the analysis and for
+  sufficiently small steps, on which `theta = 1/2`. The constants depend on
+  `N`. Steps with `theta > 1/2` are first order in the resource.
+
+Admissibility policy and floating point. Externally supplied fields (initial
+states, and fields modified since the last committed step) must satisfy
+`0 <= phi <= 1` and `c >= 0` exactly; otherwise an `ArgumentError` is raised.
+Fields committed by the scheme, recognized by bitwise equality with the
+copies kept in the workspace, were checked when they were generated. Stage
+and endpoint values may depart from the bounds by rounding: departures up to
+`1024 eps` (relative to the resource scale for `c`) are accepted unmodified
+and reported, and larger ones raise a `DomainError` without committing the
+step. The frozen consumption coefficient must be non-negative up to the
+corresponding rounding allowance. External elastic tensors must be symmetric
+positive definite and unimodular to rounding. No field is clipped or
+normalized. The computed entries of `exp(Psi)` lose relative accuracy as
+`|Psi|` grows (see `PredictorCorrectorStepReport`).
 """
 struct StructurePreservingPredictorCorrector{B<:OpenChannelBoundaryData}
     boundary::B
@@ -660,6 +692,7 @@ function _pc_freeze(phi, psi_p, psi_q, resource, U, V, t::Float64, context::IMEX
         inflow_top=samples.resource_inflow,
         bottom_dirichlet=samples.resource_wall,
         top_dirichlet=samples.resource_outlet,
+        consumption_atol=_pc_consumption_allowance(models.resource_consumption, resource, metrics),
     )
 
     nu = zeros(Float64, Nx, Ny)
@@ -730,6 +763,84 @@ end
 # ==============================================================================
 
 """
+Rounding allowance of `StructurePreservingPredictorCorrector` for the bounds
+`0 <= phi <= 1` and `c >= 0` of internally generated fields: a fixed multiple
+of the unit roundoff, absolute for `phi` and relative to the resource scale
+for `c`.
+"""
+const _PC_ROUNDING_ALLOWANCE = 1024 * eps(Float64)
+
+"""
+Allowance for the frozen consumption coefficient. The coefficient is linear
+in `phi`, and it can be negative only through a departure of `phi` below zero
+within the rounding allowance; twice that departure, times the coefficient
+at `phi = 1`, bounds the result including the rounding of its evaluation.
+"""
+function _pc_consumption_allowance(model, resource, metrics::MeshMetrics)
+    unit = zeros(Float64, size(resource))
+    consumption_coefficient!(unit, model, ones(Float64, size(resource)), resource, metrics)
+    return 2 * _PC_ROUNDING_ALLOWANCE * max(0.0, maximum(unit))
+end
+
+"""
+Admissibility of the incoming indicator and resource. A field that is bitwise
+equal to the one last committed by the scheme in this workspace was generated
+internally and checked when it was committed. Any other field is supplied
+externally and must satisfy the assumptions of the analysis exactly,
+`0 <= phi <= 1` and `c >= 0`; both are representable in floating point, so no
+allowance is granted, and nothing is clipped.
+"""
+function _pc_check_incoming_fields(state::FSIState, pc::PredictorCorrectorWorkspace)
+    if !(pc.psi_valid && isequal(state.phi, pc.phi_last))
+        lo, hi = extrema(state.phi)
+        (lo >= 0 && hi <= 1) || throw(ArgumentError(
+            "$_PC_NAME: an externally supplied indicator must satisfy 0 <= phi <= 1; " *
+            "minimum = $lo, maximum = $hi. It is not clipped."
+        ))
+    end
+    if !(pc.psi_valid && isequal(state.resource, pc.resource_last))
+        lo = minimum(state.resource)
+        lo >= 0 || throw(ArgumentError(
+            "$_PC_NAME: an externally supplied resource must satisfy c >= 0; " *
+            "minimum = $lo. It is not clipped."
+        ))
+    end
+    return nothing
+end
+
+"""Largest magnitude of the resource boundary data sampled at one freeze."""
+function _pc_resource_data_scale(samples)
+    scale = maximum(abs, samples.resource_inflow)
+    samples.resource_wall === nothing || (scale = max(scale, maximum(abs, samples.resource_wall)))
+    samples.resource_outlet === nothing || (scale = max(scale, maximum(abs, samples.resource_outlet)))
+    return scale
+end
+
+"""
+Bounds of an internally generated indicator and resource (a stage value or
+the endpoint). In exact arithmetic they hold under the conditions of the
+analysis. Floating-point departures up to the rounding allowance are accepted
+unmodified and are reported in `PredictorCorrectorStepReport`; a larger
+departure means that the property has been lost beyond rounding, and the step
+is refused with a `DomainError` before anything is committed.
+"""
+function _pc_check_generated_fields(phi, resource, scale::Float64, label::AbstractString, t::Float64, dt::Float64)
+    tol_phi = _PC_ROUNDING_ALLOWANCE
+    lo, hi = extrema(phi)
+    (lo >= -tol_phi && hi <= 1 + tol_phi) || throw(DomainError(dt,
+        "$_PC_NAME: the $label indicator leaves [0, 1] beyond the rounding allowance " *
+        "$tol_phi (minimum = $lo, maximum = $hi) at t = $t; the step is not committed."
+    ))
+    tol_c = _PC_ROUNDING_ALLOWANCE * max(scale, maximum(abs, resource))
+    c_min = minimum(resource)
+    c_min >= -tol_c || throw(DomainError(dt,
+        "$_PC_NAME: the $label resource is negative beyond the rounding allowance " *
+        "$tol_c (minimum = $c_min) at t = $t; the step is not committed."
+    ))
+    return nothing
+end
+
+"""
 `Psi^n` of the step: the cached logarithm if `state.sigma_*` are the tensors
 last written by the scheme, otherwise a validated reconstruction (returned
 without modifying the cache).
@@ -782,8 +893,6 @@ end
 # DIAGNOSTICS
 # ==============================================================================
 
-_pc_cell_sum(values, volume) = sum(vec(values) .* volume)
-
 """Integrated outward velocity through `Gamma_0` and `Gamma`."""
 function _pc_boundary_velocity_flux(V, metrics::MeshMetrics)
     Ny = metrics.Ny
@@ -829,6 +938,7 @@ function _integrate_step_predictor_corrector!(
     volume = ops.cell_volume
 
     _validate_predictor_corrector_state(state, context)
+    _pc_check_incoming_fields(state, pc)
     psi_p_n, psi_q_n, reconstructed = _pc_current_psi(pc, state)
 
     # First Courant test, before any evaluation or solve.
@@ -853,6 +963,11 @@ function _integrate_step_predictor_corrector!(
     m_n = volume .* vec(c_n)
     m_t = _pc_resource_solve(Fn.A, dt, m_n .+ dt .* Fn.s)
     c_t = reshape(m_t ./ volume, Nx, Ny)
+    all(isfinite, phi_t) && all(isfinite, c_t) || throw(DomainError(
+        dt, "$_PC_NAME produced a non-finite provisional indicator or resource at t = $t; the step is not committed."
+    ))
+    resource_scale = max(maximum(abs, c_n), _pc_resource_data_scale(Fn.samples))
+    _pc_check_generated_fields(phi_t, c_t, resource_scale, "provisional", t, dt)
     G_t = _pc_growth(phi_t, c_t, context)
     nu_t = zeros(Float64, Nx, Ny)
     viscosity_field!(nu_t, context.models.viscosity, phi_t, metrics)
@@ -900,6 +1015,8 @@ function _integrate_step_predictor_corrector!(
             dt, "$_PC_NAME produced a non-finite $name at t = $t1; the step is not committed."
         ))
     end
+    resource_scale = max(resource_scale, maximum(abs, c_t), _pc_resource_data_scale(Ft.samples))
+    _pc_check_generated_fields(phi_1, c_1, resource_scale, "endpoint", t1, dt)
     sigma_xx = zeros(Float64, Nx, Ny)
     sigma_yy = zeros(Float64, Nx, Ny)
     sigma_xy = zeros(Float64, Nx, Ny)
@@ -914,21 +1031,21 @@ function _integrate_step_predictor_corrector!(
     outflow_n = _pc_boundary_velocity_flux(V_n, metrics)
     outflow_t = _pc_boundary_velocity_flux(V_t, metrics)
     outflow_1 = _pc_boundary_velocity_flux(V_1, metrics)
-    phase_defect = _pc_cell_sum(phi_1, volume) - _pc_cell_sum(phi_n, volume) -
-        0.5 * dt * (_pc_cell_sum(phi_n .* Fn.G, volume) - flux_n + _pc_cell_sum(phi_t .* G_t, volume) - flux_t)
-    complement_defect = _pc_cell_sum(1.0 .- phi_1, volume) - _pc_cell_sum(1.0 .- phi_n, volume) -
+    phase_defect = _cell_integral(phi_1, metrics) - _cell_integral(phi_n, metrics) -
+        0.5 * dt * (_cell_integral(phi_n .* Fn.G, metrics) - flux_n + _cell_integral(phi_t .* G_t, metrics) - flux_t)
+    complement_defect = _cell_integral(1.0 .- phi_1, metrics) - _cell_integral(1.0 .- phi_n, metrics) -
         0.5 * dt * (
-            _pc_cell_sum((1.0 .- phi_n) .* Fn.G, volume) - (outflow_n - flux_n) +
-            _pc_cell_sum((1.0 .- phi_t) .* G_t, volume) - (outflow_t - flux_t)
+            _cell_integral((1.0 .- phi_n) .* Fn.G, metrics) - (outflow_n - flux_n) +
+            _cell_integral((1.0 .- phi_t) .* G_t, metrics) - (outflow_t - flux_t)
         )
     mixture_defect = max(
-        abs(outflow_n - _pc_cell_sum(Fn.G, volume)),
-        abs(outflow_t - _pc_cell_sum(G_t, volume)),
-        abs(outflow_1 - _pc_cell_sum(G_1, volume)),
+        abs(outflow_n - _cell_integral(Fn.G, metrics)),
+        abs(outflow_t - _cell_integral(G_t, metrics)),
+        abs(outflow_1 - _cell_integral(G_1, metrics)),
     )
-    resource_defect = _pc_cell_sum(c_1, volume) - _pc_cell_sum(c_n, volume) + dt * (
-        explicit_weight * (_pc_cell_sum(Fn.consumption .* c_n, volume) + _pc_resource_boundary_outflow(Fn, V_n, c_n, metrics)) +
-        theta * (_pc_cell_sum(Ft.consumption .* c_1, volume) + _pc_resource_boundary_outflow(Ft, V_t, c_1, metrics))
+    resource_defect = _cell_integral(c_1, metrics) - _cell_integral(c_n, metrics) + dt * (
+        explicit_weight * (_cell_integral(Fn.consumption .* c_n, metrics) + _pc_resource_boundary_outflow(Fn, V_n, c_n, metrics)) +
+        theta * (_cell_integral(Ft.consumption .* c_1, metrics) + _pc_resource_boundary_outflow(Ft, V_t, c_1, metrics))
     )
     sigma_diagnostics = structure_tensor_diagnostics(sigma_xx, sigma_yy, sigma_xy)
     report = PredictorCorrectorStepReport(
@@ -969,6 +1086,8 @@ function _integrate_step_predictor_corrector!(
     copyto!(pc.sigma_xx_last, sigma_xx)
     copyto!(pc.sigma_yy_last, sigma_yy)
     copyto!(pc.sigma_xy_last, sigma_xy)
+    copyto!(pc.phi_last, phi_1)
+    copyto!(pc.resource_last, c_1)
     pc.psi_valid = true
     reconstructed && (pc.psi_reconstructions += 1)
     return report
@@ -983,6 +1102,7 @@ function _make_velocity_compatible_predictor_corrector!(state::FSIState, context
     ops = context.scheme_operators
     _validate_state(state, metrics)
     all(isfinite, state.V) || throw(ArgumentError("state.V contains non-finite values."))
+    _pc_check_incoming_fields(state, work.predictor_corrector)
     G = _pc_growth(state.phi, state.resource, context)
     u_init = open_channel_velocity_vector(ops, state.U, state.V)
     n = length(u_init)
@@ -1031,7 +1151,10 @@ only pressure reported by the scheme; the stage multipliers are discarded.
 
 The log tensor is read from the workspace if `state.sigma_*` are the tensors
 last written by the scheme, and is otherwise reconstructed (with the
-admissibility checks of the step) without modifying the workspace. Neither
+admissibility checks of the step) without modifying the workspace. The
+indicator and the resource are subject to the admissibility policy of the
+scheme: fields not committed by it must satisfy `0 <= phi <= 1` and `c >= 0`
+exactly. Neither
 `state` nor `workspace` is modified. One sparse direct solve with `D H` is
 required.
 """
@@ -1041,6 +1164,7 @@ function diagnostic_pressure(state::FSIState, t::Real, context::IMEXContext, wor
     ))
     isfinite(t) || throw(ArgumentError("t must be finite."))
     _validate_predictor_corrector_state(state, context)
+    _pc_check_incoming_fields(state, work.predictor_corrector)
     psi_p, psi_q, _ = _pc_current_psi(work.predictor_corrector, state)
     return _pc_diagnostic_pressure(
         copy(state.phi), copy(psi_p), copy(psi_q), copy(state.resource),

@@ -365,7 +365,7 @@ end
 raw"""
     assemble_resource_mass_operator(geometry_or_metrics, U, V, diffusivity, consumption;
                                     inflow_top, bottom_dirichlet=nothing,
-                                    top_dirichlet=nothing) -> (A, s)
+                                    top_dirichlet=nothing, consumption_atol=0) -> (A, s)
 
 Frozen resource operator of an x-periodic channel with a wall `Gamma_0` at the
 bottom (`V[:, 1] = 0`) and an open boundary `Gamma` at the top, in mass form
@@ -388,8 +388,11 @@ zero diffusive flux (`nothing`) or `T_f = |f| D_K/delta` with `delta` the
 distance from the centre to the boundary for Dirichlet data
 (`bottom_dirichlet`, `top_dirichlet`, one value per column). The consumption
 `consumption[K] * y_K` is linear in `y` with a frozen coefficient (see
-`TransportConstitutive.consumption_coefficient!`), which is non-negative at
-admissible states; it is used as evaluated, without clipping.
+`TransportConstitutive.consumption_coefficient!`). The coefficient must be
+non-negative, as at admissible states; values in `[-consumption_atol, 0)`
+are accepted only as rounding-level departures, for which the caller
+supplies the bound `consumption_atol >= 0`. Accepted values are used as
+evaluated, without clipping; smaller values raise an `ArgumentError`.
 
 `diffusivity` is the evaluated coefficient of the equation being solved, so a
 scaling such as `1/Pe` enters only through it. For a non-negative consumption
@@ -417,6 +420,7 @@ function assemble_resource_mass_operator(
     inflow_top::AbstractVector,
     bottom_dirichlet::Union{Nothing,AbstractVector}=nothing,
     top_dirichlet::Union{Nothing,AbstractVector}=nothing,
+    consumption_atol::Real=0,
 )
     Nx, Ny = geometry.Nx, geometry.Ny
     size(U) == (Nx + 1, Ny) || throw(DimensionMismatch("U must have size $((Nx + 1, Ny))."))
@@ -427,8 +431,13 @@ function assemble_resource_mass_operator(
     all(x -> isfinite(x) && x > 0, diffusivity) || throw(ArgumentError(
         "The resource operator requires finite, strictly positive diffusivities."
     ))
-    all(isfinite, consumption) || throw(ArgumentError(
-        "The consumption coefficient must be finite."
+    (isfinite(consumption_atol) && consumption_atol >= 0) || throw(ArgumentError(
+        "consumption_atol must be finite and non-negative."
+    ))
+    all(x -> isfinite(x) && x >= -consumption_atol, consumption) || throw(ArgumentError(
+        "The consumption coefficient must be finite and non-negative " *
+        "(rounding allowance consumption_atol = $consumption_atol); " *
+        "minimum = $(minimum(consumption))."
     ))
     all(iszero, view(V, :, 1)) || throw(ArgumentError(
         "The wall velocity V[:, 1] must vanish on Gamma_0."

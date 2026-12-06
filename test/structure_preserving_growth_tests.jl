@@ -579,6 +579,17 @@ end
 
     @test_throws ArgumentError assemble_resource_mass_operator(metrics, Z, Zv, zeros(N, N), zeros(N, N); inflow_top=zeros(N))
     @test_throws ArgumentError assemble_resource_mass_operator(metrics, Z, Zv, Dfield, fill(NaN, N, N); inflow_top=zeros(N))
+    # The positivity argument assumes a non-negative consumption coefficient:
+    # negative values are refused unless they lie within the rounding
+    # allowance supplied by the caller, and accepted values are not modified.
+    tiny = fill(-1e-17, N, N)
+    @test_throws ArgumentError assemble_resource_mass_operator(metrics, Z, Zv, Dfield, tiny; inflow_top=zeros(N))
+    A_tiny, _ = assemble_resource_mass_operator(metrics, Z, Zv, Dfield, tiny; inflow_top=zeros(N), consumption_atol=1e-16)
+    @test Matrix(A_tiny) == Matrix(A_pe) + 1e-17 * I
+    @test_throws ArgumentError assemble_resource_mass_operator(metrics, Z, Zv, Dfield, fill(-1e-3, N, N);
+                                                               inflow_top=zeros(N), consumption_atol=1e-16)
+    @test_throws ArgumentError assemble_resource_mass_operator(metrics, Z, Zv, Dfield, zeros(N, N);
+                                                               inflow_top=zeros(N), consumption_atol=-1.0)
     Vwall = copy(Zv); Vwall[1, 1] = 1.0
     @test_throws ArgumentError assemble_resource_mass_operator(metrics, Z, Vwall, Dfield, zeros(N, N); inflow_top=zeros(N))
 end
@@ -1138,6 +1149,106 @@ end
     @test _pc_same(state, reference) && _pc_cache(work) == cache
     state.sigma_xx[2, 2] = -1.0
     @test_throws ArgumentError integrate_step!(state, 3e-2, 1e-2, context, work)
+end
+
+@testset "Predictor-corrector: admissibility of external and generated fields" begin
+    # External fields must satisfy the assumptions of the analysis exactly.
+    # Fields committed by the scheme are recognized by bitwise equality and may
+    # carry rounding departures up to the allowance. Nothing is clipped.
+    N = 6
+    tau = _TI._PC_ROUNDING_ALLOWANCE
+    @test tau == 1024 * eps(Float64)
+    grid, metrics, context, work = _pc_setup(N)
+    base = _pc_state(grid, N)
+    make_velocity_compatible!(base, context, work)
+    dt = 0.02
+
+    # The exact bounds themselves are admissible.
+    edge = _pc_copy(base)
+    edge.phi[1, 1] = 0.0; edge.phi[2, 2] = 1.0; edge.resource[3, 3] = 0.0
+    w = allocate_imex_workspace(metrics)
+    make_velocity_compatible!(edge, context, w)
+    @test integrate_step!(edge, 0.0, dt, context, w) isa PredictorCorrectorStepReport
+
+    # External departures, however small, are refused by the step, the
+    # initialization and the diagnostic pressure; the state is unchanged.
+    for (field, k, value) in ((:phi, 5, -1e-300), (:phi, 7, nextfloat(1.0)), (:resource, 9, -1e-300))
+        bad = _pc_copy(base)
+        getfield(bad, field)[k] = value
+        snapshot = _pc_copy(bad)
+        w = allocate_imex_workspace(metrics)
+        @test_throws ArgumentError integrate_step!(bad, 0.0, dt, context, w)
+        @test_throws ArgumentError make_velocity_compatible!(bad, context, w)
+        @test_throws ArgumentError diagnostic_pressure(bad, 0.0, context, w)
+        @test _pc_same(bad, snapshot) && !w.predictor_corrector.psi_valid
+    end
+
+    # Committed fields are internal; a later modification makes them external.
+    state = _pc_copy(base)
+    w = allocate_imex_workspace(metrics)
+    integrate_step!(state, 0.0, dt, context, w)
+    pc = w.predictor_corrector
+    @test isequal(state.phi, pc.phi_last) && isequal(state.resource, pc.resource_last)
+    modified = _pc_copy(state)
+    modified.resource[4] = -1e-300
+    @test_throws ArgumentError integrate_step!(modified, dt, dt, context, w)
+    @test_throws ArgumentError diagnostic_pressure(modified, dt, context, w)
+
+    # A rounding-level departure of a committed indicator (emulated in the
+    # workspace copy) is accepted and used as it is: its frozen consumption
+    # coefficient is negative, within the allowance, and is not clipped.
+    model = context.models.resource_consumption
+    @test _TI._pc_consumption_allowance(model, fill(0.25, N, N), metrics) == 2 * tau * (0.3 / 1.25)
+    @test _TI._pc_consumption_allowance(NoResourceConsumption(), fill(0.25, N, N), metrics) == 0.0
+    k = argmin(state.phi)
+    internal = _pc_copy(state)
+    w_internal = deepcopy(w)
+    internal.phi[k] = -4 * eps(Float64)
+    copyto!(w_internal.predictor_corrector.phi_last, internal.phi)
+    make_velocity_compatible!(internal, context, w_internal)
+    pci = w_internal.predictor_corrector
+    F = _TI._pc_freeze(internal.phi, pci.psi_p, pci.psi_q, internal.resource, internal.U, internal.V, dt, context)
+    @test F.consumption[k] == 0.3 * internal.phi[k] / (1.0 + internal.resource[k]) < 0
+    @test -F.consumption[k] <= _TI._pc_consumption_allowance(model, internal.resource, metrics)
+    report = integrate_step!(internal, dt, dt, context, w_internal)
+    @test report.minimum_phi == minimum(internal.phi) >= -tau
+    @test isequal(internal.phi, pci.phi_last)
+
+    # Departures beyond the allowance are not attributed to rounding and
+    # nothing is committed: with consumption the frozen coefficient is
+    # refused, without it the provisional indicator is refused.
+    for (consumption, exception, fragment) in (
+        (SaturatingResourceConsumption(0.3, 1.0), ArgumentError, "consumption coefficient must be finite and non-negative"),
+        (NoResourceConsumption(), DomainError, "provisional indicator leaves [0, 1]"),
+    )
+        grid, metrics, ctx, w = _pc_setup(N; consumption=consumption)
+        forged = _pc_state(grid, N)
+        make_velocity_compatible!(forged, ctx, w)
+        integrate_step!(forged, 0.0, dt, ctx, w)
+        k = argmin(forged.phi)
+        forged.phi[k] = -0.01
+        copyto!(w.predictor_corrector.phi_last, forged.phi)
+        make_velocity_compatible!(forged, ctx, w)
+        snapshot = _pc_copy(forged)
+        cache = _pc_cache(w)
+        err = try
+            integrate_step!(forged, dt, dt, ctx, w)
+            nothing
+        catch e
+            e
+        end
+        @test err isa exception && occursin(fragment, sprint(showerror, err))
+        @test _pc_same(forged, snapshot) && isequal(_pc_cache(w), cache)
+    end
+
+    # The allowance is absolute for phi and relative to the resource scale for c.
+    check(phi, c, scale) = _TI._pc_check_generated_fields(phi, c, scale, "test", 0.0, 0.1)
+    @test check([0.0 -tau; 1.0 1 + tau], [0.0, -tau], 1.0) === nothing
+    @test_throws DomainError check([-2tau], [1.0], 1.0)
+    @test_throws DomainError check([1 + 2tau], [1.0], 1.0)
+    @test_throws DomainError check([0.5], [-2tau], 1.0)
+    @test check([0.5], [-500tau], 1e3) === nothing
+    @test_throws DomainError check([0.5], [-500tau], 1.0)
 end
 
 @testset "Predictor-corrector: resource corrector weights" begin

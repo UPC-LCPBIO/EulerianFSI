@@ -531,8 +531,11 @@ end
 """
 State of `StructurePreservingPredictorCorrector` between accepted steps: the
 trace-free logarithm `Psi = (p, q)`, which is the authoritative elastic state,
-and the tensor components last written from it. `psi_reconstructions` counts
-the accepted steps whose `Psi` had to be reconstructed from `sigma`.
+and the tensor components, indicator and resource last committed by the
+scheme. `psi_valid` marks that a step has been committed. The committed fields
+identify the internally generated parts of an incoming state (see the
+admissibility policy of the scheme); `psi_reconstructions` counts the
+accepted steps whose `Psi` had to be reconstructed from `sigma`.
 """
 mutable struct PredictorCorrectorWorkspace
     psi_p::Matrix{Float64}
@@ -540,12 +543,15 @@ mutable struct PredictorCorrectorWorkspace
     sigma_xx_last::Matrix{Float64}
     sigma_yy_last::Matrix{Float64}
     sigma_xy_last::Matrix{Float64}
+    phi_last::Matrix{Float64}
+    resource_last::Matrix{Float64}
     psi_valid::Bool
     psi_reconstructions::Int
 end
 
 PredictorCorrectorWorkspace(Nx::Int, Ny::Int) = PredictorCorrectorWorkspace(
-    zeros(Nx, Ny), zeros(Nx, Ny), zeros(Nx, Ny), zeros(Nx, Ny), zeros(Nx, Ny), false, 0,
+    zeros(Nx, Ny), zeros(Nx, Ny), zeros(Nx, Ny), zeros(Nx, Ny), zeros(Nx, Ny),
+    zeros(Nx, Ny), zeros(Nx, Ny), false, 0,
 )
 
 mutable struct IMEXWorkspace
@@ -1344,7 +1350,9 @@ With `StructurePreservingPredictorCorrector`, the velocity is replaced by the
 `M`-orthogonal projection `u^0` onto `D u = G(phi^0, c^0)`, the solution of
 `u^0 + H p^0 = u_init`, `D u^0 = G`. The multiplier `p^0` is discarded, the
 correction potential is not used, and a named tuple with the residual
-`constraint_linf = max |D u^0 - G|` is returned.
+`constraint_linf = max |D u^0 - G|` is returned. An indicator or resource not
+committed by the scheme must satisfy `0 <= phi <= 1` and `c >= 0` exactly;
+it is refused, not clipped, otherwise.
 """
 function make_velocity_compatible!(
     state::FSIState,
