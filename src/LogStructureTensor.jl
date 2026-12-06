@@ -45,12 +45,16 @@ export sigma_from_psi,
        sigma_from_psi!,
        psi_from_sigma,
        psi_from_sigma!,
+       elastic_strain_from_psi,
+       elastic_strain_from_psi!,
        log_kinematic_tendency,
        psi_boundary_conditions,
        log_tensor_advection
 
-# Below the thresholds the closed forms lose accuracy to cancellation and are
-# replaced by their Taylor expansions about r = 0.
+# Even analytic functions of r used by the exponential and by the log
+# kinematics. `_sinhc` and `_rcoth` have no cancellation in their closed forms
+# and only need their Taylor expansions near r = 0, where the quotients are
+# undefined.
 
 @inline function _sinhc(r::Float64)
     r < 1e-4 && return 1.0 + r * r / 6.0
@@ -62,8 +66,20 @@ end
     return r / tanh(r)
 end
 
+# Taylor coefficients 2k/(2k+1)!, k = 1, 2, ..., of the positive series
+# S(r) = (r cosh r - sinh r)/r^3 = sum_k 2k r^(2k-2)/(2k+1)!, rounded once
+# from exact rationals. For r <= 3 the truncation after 16 terms is below
+# 1e-21 relative to S(r).
+const _RCOTH_DEFECT_TAYLOR = ntuple(k -> Float64((2k) // factorial(big(2k + 1))), 16)
+
+# g(r) = (1 - r coth r)/r^2. The closed form subtracts two numbers close to
+# one for small r and loses about log10(3/r^2) digits. Since
+# 1 - r coth r = -r^2 S(r) r/sinh(r), the identity g = -S(r)/sinhc(r) is used
+# for r <= 3: S is a sum of positive terms evaluated by Horner's rule, so both
+# factors carry only a few rounding errors. For r > 3, r coth r > 3 and the
+# closed form is well conditioned. g(0) = -1/3.
 @inline function _rcoth_defect(r::Float64)
-    r < 1e-3 && return -1.0 / 3.0 + r * r / 45.0
+    r <= 3.0 && return -evalpoly(r * r, _RCOTH_DEFECT_TAYLOR) / _sinhc(r)
     return (1.0 - r / tanh(r)) / (r * r)
 end
 
@@ -108,6 +124,34 @@ function sigma_from_psi!(sigma_xx, sigma_yy, sigma_xy, p, q)
         sigma_xx[k], sigma_yy[k], sigma_xy[k] = sigma_from_psi(Float64(p[k]), Float64(q[k]))
     end
     return sigma_xx, sigma_yy, sigma_xy
+end
+
+raw"""
+    elastic_strain_from_psi(p, q) -> (e_xx, e_yy, e_xy)
+
+Components of `exp(Psi) - I`, evaluated as
+
+\exp(\Psi) - I = 2\sinh^2(r/2)\,I + \frac{\sinh r}{r}\,\Psi .
+
+The spherical part avoids the cancellation in `cosh(r) - 1`, so the result
+keeps its relative accuracy as `r -> 0`, where subtracting the identity from
+the components of [`sigma_from_psi`](@ref) would leave an absolute error of
+order `eps`. For large `r` the components are of size `cosh(r)` and the
+floating-point limitations described in the module documentation apply.
+"""
+@inline function elastic_strain_from_psi(p::Float64, q::Float64)
+    r = sqrt(p * p + q * q)
+    half = sinh(0.5 * r)
+    spherical = 2.0 * half * half
+    s = _sinhc(r)
+    return spherical + s * p, spherical - s * p, s * q
+end
+
+function elastic_strain_from_psi!(e_xx, e_yy, e_xy, p, q)
+    @inbounds for k in eachindex(p, q, e_xx, e_yy, e_xy)
+        e_xx[k], e_yy[k], e_xy[k] = elastic_strain_from_psi(Float64(p[k]), Float64(q[k]))
+    end
+    return e_xx, e_yy, e_xy
 end
 
 function psi_from_sigma!(p, q, sigma_xx, sigma_yy, sigma_xy)
