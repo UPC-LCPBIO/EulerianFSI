@@ -169,6 +169,7 @@ export Periodic,
        OpenChannelBoundaryData,
        open_channel_boundary_conditions,
        StructurePreservingPredictorCorrector,
-       PredictorCorrectorStepReport
+       PredictorCorrectorStepReport,
+       diagnostic_pressure
 
 end # module EulerianFSI

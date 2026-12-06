@@ -1190,3 +1190,158 @@ end
         @test abs(report.resource_balance_defect) <= 1e-13
     end
 end
+
+# ------------------------------------------------------------------------------
+# Diagnostic pressure and fixed-grid temporal order
+# ------------------------------------------------------------------------------
+
+@testset "Predictor-corrector: diagnostic pressure" begin
+    N = 5
+    pressure_times = Float64[]
+    p_gamma(x, t) = (push!(pressure_times, t); 0.3 + 0.1 * sin(2pi * x) + t)
+    grid, metrics, context, work = _pc_setup(N; boundary=OpenChannelBoundaryData(outlet_pressure=p_gamma))
+    state = _pc_state(grid, N)
+    make_velocity_compatible!(state, context, work)
+    for n in 0:2
+        integrate_step!(state, n * 0.01, 0.01, context, work)
+    end
+    empty!(pressure_times)
+    reference = _pc_copy(state)
+    cache = _pc_cache(work)
+    correction = copy(work.correction)
+    p1 = diagnostic_pressure(state, 0.03, context, work)
+    @test pressure_times == fill(0.03, N)                 # data at the requested time only
+    p2 = diagnostic_pressure(state, 0.03, context, work)
+    @test p1 == p2 && size(p1) == (N, N) && all(isfinite, p1)
+    @test _pc_same(state, reference) && _pc_cache(work) == cache && isequal(work.correction, correction)
+    # A pure function of the state and the log cache: another workspace with
+    # the same cache gives the same pressure.
+    other = allocate_imex_workspace(metrics)
+    other_pc, pc = other.predictor_corrector, work.predictor_corrector
+    for name in (:psi_p, :psi_q, :sigma_xx_last, :sigma_yy_last, :sigma_xy_last)
+        copyto!(getfield(other_pc, name), getfield(pc, name))
+    end
+    other_pc.psi_valid = true
+    @test diagnostic_pressure(state, 0.03, context, other) == p1
+    # Without a cache the log tensor is reconstructed, to rounding.
+    @test maximum(abs, diagnostic_pressure(state, 0.03, context, allocate_imex_workspace(metrics)) .- p1) <=
+          1e-11 * maximum(abs, p1)
+    # A uniform shift of p_Gamma shifts the pressure by the same constant and
+    # leaves the endpoint tendencies of the state unchanged.
+    shifted = OpenChannelBoundaryData(outlet_pressure=(x, t) -> 0.3 + 0.1 * sin(2pi * x) + t + 2.5)
+    _, _, context_shift, _ = _pc_setup(N; boundary=shifted)
+    @test maximum(abs, diagnostic_pressure(state, 0.03, context_shift, work) .- p1 .- 2.5) <= 1e-11
+    # Refused for other schemes and for invalid times.
+    @test_throws ArgumentError diagnostic_pressure(state, NaN, context, work)
+    four_stage = build_imex_context(metrics, open_channel_boundary_conditions(OpenChannelBoundaryData()),
+        FSIModels(); numerics=IMEXNumerics())
+    @test_throws ArgumentError diagnostic_pressure(state, 0.0, four_stage, work)
+end
+
+@testset "Predictor-corrector: second order in time with the diagnostic pressure" begin
+    # Fixture of the accepted temporal-accuracy verification: N = 3, affine
+    # material fields, a smooth projected velocity, outflow and inflow data,
+    # a time-dependent Dirichlet resource datum and outlet pressure.
+    N = 3
+    m = N * N
+    sigma_in = sigma_from_psi(0.04, -0.03)
+    boundary = OpenChannelBoundaryData(
+        phi_inflow=0.25,
+        sigma_inflow=(xx=sigma_in[1], yy=sigma_in[2], xy=sigma_in[3]),
+        resource_inflow=0.8,
+        resource_outlet=Dirichlet((x, t) -> 0.6 + 0.1 * t),
+        outlet_pressure=(x, t) -> 0.05 * sin(2pi * x) + 0.4 * t,
+    )
+    grid, metrics = _channel_metrics(N)
+    models = FSIModels(
+        growth_source=SaturatingResourceGrowth(1.0, 1.0),
+        resource_consumption=SaturatingResourceConsumption(0.7, 1.0),
+        viscosity=ConstantViscosity(0.04),
+        diffusivity=ConstantDiffusivity(0.06),
+        elastic_stress=LinearInternalTensorStress(1.0),
+        phase_field_method=PirozzoliUWCDIPhaseField(N; delta_normal=0.01),
+    )
+    numerics = IMEXNumerics(scheme=StructurePreservingPredictorCorrector(boundary=boundary))
+    context = build_imex_context(metrics, models; numerics=numerics)
+    ops = context.scheme_operators
+    W = ops.cell_volume
+    DH = Matrix(ops.D * ops.H)
+    B = Matrix(ops.H) / DH                               # lift: D B = I
+    P = I - B * Matrix(ops.D)                            # projection onto ker D along ran H
+    @test maximum(abs, Matrix(ops.D) * B - I) <= 1e-12 && maximum(abs, P * Matrix(ops.H)) <= 1e-12
+
+    phi0 = [0.32 + 0.03 * (i - 1) + 0.04 * (j - 1) for i in 1:N, j in 1:N]
+    p0 = [0.09 + 0.013 * (i - 1) - 0.008 * (j - 1) for i in 1:N, j in 1:N]
+    q0 = [-0.06 + 0.007 * (j - 1) + 0.006 * (i - 1) for i in 1:N, j in 1:N]
+    c0 = [0.5 + 0.11 * (i - 1) + 0.045 * (j - 1) for i in 1:N, j in 1:N]
+    sxx, syy, sxy = zeros(N, N), zeros(N, N), zeros(N, N)
+    sigma_from_psi!(sxx, syy, sxy, p0, q0)
+    # The scheme starts from the validated reconstruction of sigma; the
+    # reference starts from the same logarithm.
+    template = FSIState(zeros(N + 1, N), zeros(N, N + 1), phi0, c0, sxx, syy, sxy)
+    p0, q0, _ = _TI._pc_current_psi(allocate_imex_workspace(metrics).predictor_corrector, template)
+    growth(phi, c) = _TI._pc_growth(phi, c, context)
+    v0 = P * (0.07 .* sin.((0:2m-1) .+ 0.7))
+    u0 = v0 .+ B * vec(growth(phi0, c0))
+    arrays(u) = open_channel_velocity_arrays!(zeros(N + 1, N), zeros(N, N + 1), ops, u)
+
+    function reduced(z, t)
+        phi = reshape(z[1:m], N, N)
+        p = reshape(z[m+1:2m], N, N)
+        q = reshape(z[2m+1:3m], N, N)
+        mass = z[3m+1:4m]
+        c = reshape(mass ./ W, N, N)
+        U, V = arrays(z[4m+1:end] .+ B * vec(growth(phi, c)))
+        F = _TI._pc_freeze(phi, p, q, c, U, V, t, context)
+        return vcat(vec(F.R), vec(F.Jp), vec(F.Jq), F.A * mass .+ F.s, P * (F.E .+ F.Lu))
+    end
+    T = 0.008
+    z = vcat(vec(phi0), vec(p0), vec(q0), W .* vec(c0), v0)
+    substeps = 512
+    k = T / substeps
+    for l in 0:substeps-1
+        t = l * k
+        k1 = reduced(z, t)
+        k2 = reduced(z .+ (k / 2) .* k1, t + k / 2)
+        k3 = reduced(z .+ (k / 2) .* k2, t + k / 2)
+        k4 = reduced(z .+ k .* k3, t + k)
+        z = z .+ (k / 6) .* (k1 .+ 2 .* k2 .+ 2 .* k3 .+ k4)
+    end
+    phi_r = reshape(z[1:m], N, N)
+    p_r = reshape(z[m+1:2m], N, N)
+    q_r = reshape(z[2m+1:3m], N, N)
+    c_r = reshape(z[3m+1:4m] ./ W, N, N)
+    G_r = growth(phi_r, c_r)
+    U_r, V_r = arrays(z[4m+1:end] .+ B * vec(G_r))
+    nu_r = fill(0.04, N, N)
+    T_r = _TI._pc_cell_stress(phi_r, p_r, q_r, G_r, nu_r, models.elastic_stress)
+    pressure_r = _TI._pc_diagnostic_pressure(phi_r, p_r, q_r, c_r, U_r, V_r, T, context)
+
+    state_errors = Float64[]
+    pressure_errors = Float64[]
+    for n in (8, 16, 32)
+        work = allocate_imex_workspace(metrics)
+        U, V = arrays(u0)
+        state = FSIState(U, V, copy(phi0), copy(c0), copy(sxx), copy(syy), copy(sxy))
+        for l in 0:n-1
+            report = integrate_step!(state, l * T / n, T / n, context, work)
+            @test report.theta == 0.5
+            @test report.constraint_linf <= 1e-13
+        end
+        pc = work.predictor_corrector
+        stress = _TI._pc_cell_stress(state.phi, pc.psi_p, pc.psi_q, growth(state.phi, state.resource),
+                                     nu_r, models.elastic_stress)
+        push!(state_errors, maximum((
+            maximum(abs, state.U .- U_r), maximum(abs, state.V .- V_r),
+            maximum(abs, state.phi .- phi_r), maximum(abs, state.resource .- c_r),
+            maximum(abs, pc.psi_p .- p_r), maximum(abs, pc.psi_q .- q_r),
+            maximum(maximum(abs, a .- b) for (a, b) in zip(stress, T_r)),
+        )))
+        push!(pressure_errors, maximum(abs, diagnostic_pressure(state, T, context, work) .- pressure_r))
+    end
+    state_ratios = state_errors[1:2] ./ state_errors[2:3]
+    pressure_ratios = pressure_errors[1:2] ./ pressure_errors[2:3]
+    @test all(3.7 .< state_ratios .< 4.4)
+    @test all(3.7 .< pressure_ratios .< 4.4)
+    @test state_errors[3] > 1e3 * eps()                  # well above rounding
+end

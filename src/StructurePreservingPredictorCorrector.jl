@@ -991,3 +991,59 @@ function _make_velocity_compatible_predictor_corrector!(state::FSIState, context
     open_channel_velocity_arrays!(state.U, state.V, ops, u0)
     return (constraint_linf = maximum(abs, divergence(state.U, state.V, metrics) .- G),)
 end
+
+# ==============================================================================
+# DIAGNOSTIC PRESSURE
+# ==============================================================================
+
+"""
+Diagnostic pressure at the state `(phi, Psi, c, u = (U, V))` and time `t`,
+from one evaluation of the frozen quantities.
+"""
+function _pc_diagnostic_pressure(phi, psi_p, psi_q, resource, U, V, t::Float64, context::IMEXContext)
+    ops = context.scheme_operators
+    metrics = context.metrics
+    F = _pc_freeze(phi, psi_p, psi_q, resource, U, V, t, context)
+    G_phi = zeros(Float64, metrics.Nx, metrics.Ny)
+    G_c = zeros(Float64, metrics.Nx, metrics.Ny)
+    growth_source_derivatives!(G_phi, G_c, context.models.growth_source, phi, resource)
+    m = ops.cell_volume .* vec(resource)
+    resource_rate = (F.A * m .+ F.s) ./ ops.cell_volume
+    rhs = ops.D * (F.E .+ F.Lu) .- vec(G_phi) .* vec(F.R) .- vec(G_c) .* resource_rate
+    pressure = lu(sparse(ops.D * ops.H)) \ rhs
+    return reshape(pressure, metrics.Nx, metrics.Ny)
+end
+
+raw"""
+    diagnostic_pressure(state, t, context, workspace) -> Matrix{Float64}
+
+Pressure of `StructurePreservingPredictorCorrector` at the state `state` and
+time `t`, i.e. the endpoint kinematic pressure
+
+p = (D H)^{-1}\Big\{ D\big[E(Y, t) + L(\phi) u\big] - G_\phi R(Y)
+    - G_c W^{-1}\big(A(Y, t) m + s(Y, t)\big) \Big\},
+
+obtained by differentiating the constraint `D u = G(phi, c)` along the
+semi-discrete solution, with `G_phi`, `G_c` the partial derivatives of the
+growth rate. The open-boundary datum `p_Gamma` enters through `E_Gamma`, so
+that a uniform shift of `p_Gamma` shifts `p` by the same constant. This is the
+only pressure reported by the scheme; the stage multipliers are discarded.
+
+The log tensor is read from the workspace if `state.sigma_*` are the tensors
+last written by the scheme, and is otherwise reconstructed (with the
+admissibility checks of the step) without modifying the workspace. Neither
+`state` nor `workspace` is modified. One sparse direct solve with `D H` is
+required.
+"""
+function diagnostic_pressure(state::FSIState, t::Real, context::IMEXContext, work::IMEXWorkspace)
+    context.numerics.scheme isa StructurePreservingPredictorCorrector || throw(ArgumentError(
+        "diagnostic_pressure is defined for StructurePreservingPredictorCorrector."
+    ))
+    isfinite(t) || throw(ArgumentError("t must be finite."))
+    _validate_predictor_corrector_state(state, context)
+    psi_p, psi_q, _ = _pc_current_psi(work.predictor_corrector, state)
+    return _pc_diagnostic_pressure(
+        copy(state.phi), copy(psi_p), copy(psi_q), copy(state.resource),
+        copy(state.U), copy(state.V), Float64(t), context,
+    )
+end
