@@ -148,6 +148,100 @@ julia --project=. scripts/benchmarks/run_sugiyama_lid_driven_cavity.jl --N=128 -
 julia --project=. scripts/benchmarks/run_biofilm_growth.jl --N=64 --T=4
 ```
 
+## Structure-preserving predictor-corrector for growth in an open channel (optional)
+
+`StructurePreservingPredictorCorrector` is a linearly implicit
+predictor-corrector for isotropic growth driven by a resource. It applies to
+an x-periodic channel with a no-slip wall at `y = 0` and an open boundary `Γ`
+at `y = 1`. On `Γ` the tangential velocity vanishes, the pressure is
+prescribed and the normal velocity is free. The scheme owns its boundary data;
+every keyword has an admissible default:
+
+```julia
+boundary = OpenChannelBoundaryData(
+    outlet_pressure=0.0,                    # p_Γ
+    phi_inflow=0.0,                         # ϕ entering through Γ, in [0, 1]
+    sigma_inflow=(xx=1.0, yy=1.0, xy=0.0),  # σ entering through Γ (SPD, det σ = 1)
+    resource_inflow=1.0,                    # c entering through Γ
+    resource_wall=Neumann(0.0),             # y = 0: zero diffusive flux or Dirichlet(c_D)
+    resource_outlet=Dirichlet(1.0),         # y = 1: the same choice, independent of c_in
+)
+models = FSIModels(
+    growth_source=SaturatingResourceGrowth(Da_g, K_G),
+    resource_consumption=SaturatingResourceConsumption(Da_c, K_C),
+    viscosity=HarmonicPhaseViscosity(1 / Re, Λ_μ / Re),
+    diffusivity=HarmonicPhaseDiffusivity(1 / Pe, Λ_D / Pe),
+    elastic_stress=LinearInternalTensorStress(1 / Ca),
+    phase_field_method=PirozzoliUWCDIPhaseField(N),  # α_h = 1/h
+)
+numerics = IMEXNumerics(scheme=StructurePreservingPredictorCorrector(boundary=boundary))
+context = build_imex_context(metrics, models; numerics=numerics)
+work = allocate_imex_workspace(metrics)
+make_velocity_compatible!(state, context, work)
+report, dt_taken, rejections = integrate_step_admissible!(state, t, dt, context, work)
+p = diagnostic_pressure(state, t + dt_taken, context, work)
+```
+
+Usage notes:
+
+- **Data forms.** Each datum is a number, a vector with one value per cell
+  column, or a function `(x, t)`. Inadmissible data are refused, and inflow
+  tensors are never normalized.
+- **Boundary conditions.** The two-argument `build_imex_context` derives them
+  from the scheme. With the three-argument form, the boundary conditions must
+  equal `open_channel_boundary_conditions(boundary)`; any other setup is
+  refused, with the offending field and side named.
+- **One step.** A step takes two Courant tests: one on `u^n` before any
+  solve, one on the provisional velocity. It then takes a predictor and a
+  corrector, each with one resource solve and one coupled saddle-point solve
+  constrained by the growth rate of that stage. All solves are sparse direct.
+- **Pressure.** The stage multipliers are discarded and no pressure history
+  is kept. The pressure is `diagnostic_pressure`.
+- **Elastic state.** The trace-free logarithm `Ψ` is held in the workspace and
+  is the authoritative elastic state. `σ = exp(Ψ)` is written at each
+  accepted step.
+- **Monitoring.** `PredictorCorrectorStepReport` gives the Courant numbers,
+  `θ`, the ranges of `ϕ` and `c`, the constraint residuals, the
+  floating-point defects of the discrete balances and `r_max`.
+
+Established, for the verified configuration only, in exact arithmetic and
+with exact linear solves. This configuration is the unit square on a uniform
+`N × N` grid with `N ≥ 3`, with the closures above and `IsotropicGrowthTensor`.
+
+- Unique solvability of both saddle-point systems for every `Δt`.
+- `Ψ` is finite and trace-free, so `exp(Ψ)` is symmetric positive definite
+  with unit determinant.
+- `0 ≤ ϕ ≤ 1` after every accepted step.
+- `c ≥ 0` for every `Δt`. The corrector weight `θ` exceeds `1/2` only where
+  this is needed for positivity.
+- Discrete balances of the indicator, its complement, the mixture volume and
+  the resource.
+- Fixed-grid second order in time, including the diagnostic pressure, on
+  steps with `θ = 1/2`.
+
+The tests check these properties in Float64:
+- balance defects at rounding level;
+- bounds and positivity, including stiff backflow into empty cells;
+- error ratios of 4.000 for the state and for the pressure at `N = 3`.
+
+Not established or not verified:
+
+- **Floating-point admissibility of σ for large `|Ψ|`.** See the remarks on
+  `ε e^{2r}` above.
+- **Spatial convergence rates.** Some boundary rows of the resource diffusion
+  and of the tangential viscous operator have pointwise defects of order one.
+- **Accuracy on steps with `θ > 1/2`.** These steps are first order in the
+  resource.
+- **Repair of rejected steps.** It is not established whether a rejected step
+  can always be repaired by a finite number of step reductions.
+- **Other configurations.** Rectangular, anisotropic or non-uniform grids,
+  other boundary configurations and three dimensions are refused by the
+  configuration gate. The operators read all geometry from `MeshMetrics`, but
+  these cases have not been analysed.
+- **Excluded from the formulation.** Discrete energy estimates, a
+  sharp-interface limit, and relaxation of the elastic memory carried by the
+  fluid.
+
 ### Tests
 
 ```bash
