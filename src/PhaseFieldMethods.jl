@@ -672,6 +672,16 @@ end
 
 # UWCDI
 
+# Donor value of the UWCDI flux on an inflow face of a physical boundary. On
+# an open boundary the inflowing indicator is the prescribed exterior state,
+# `backflow_value(bc, idx)`; every other boundary type keeps the value shared
+# with the ACDI operators. The interface normal is unaffected: face
+# differences vanish on both Neumann and AdvectiveOutflow sides.
+@inline function _uwcdi_inflow_donor(bc, idx::Int, interior::Float64)
+    bc isa AdvectiveOutflow && return Float64(backflow_value(bc, idx))
+    return _phase_boundary_value(bc, idx, interior)
+end
+
 function _uwcdi_fluxes(
     model::PirozzoliUWCDIPhaseField,
     U,
@@ -713,10 +723,10 @@ function _uwcdi_fluxes(
         u = U[i, j]
 
         if !metrics.periodic_x && i == 1
-            boundary = _phase_boundary_value(bc_phi.left, j, Float64(phi[1, j]))
+            boundary = _uwcdi_inflow_donor(bc_phi.left, j, Float64(phi[1, j]))
             phi_up = u >= 0.0 ? boundary : phi[1, j]
         elseif !metrics.periodic_x && i == Nx + 1
-            boundary = _phase_boundary_value(bc_phi.right, j, Float64(phi[Nx, j]))
+            boundary = _uwcdi_inflow_donor(bc_phi.right, j, Float64(phi[Nx, j]))
             phi_up = u >= 0.0 ? phi[Nx, j] : boundary
         else
             phi_up = u >= 0.0 ? phi[iL, j] : phi[iR, j]
@@ -738,10 +748,10 @@ function _uwcdi_fluxes(
         v = V[i, j]
 
         if !metrics.periodic_y && j == 1
-            boundary = _phase_boundary_value(bc_phi.bottom, i, Float64(phi[i, 1]))
+            boundary = _uwcdi_inflow_donor(bc_phi.bottom, i, Float64(phi[i, 1]))
             phi_up = v >= 0.0 ? boundary : phi[i, 1]
         elseif !metrics.periodic_y && j == Ny + 1
-            boundary = _phase_boundary_value(bc_phi.top, i, Float64(phi[i, Ny]))
+            boundary = _uwcdi_inflow_donor(bc_phi.top, i, Float64(phi[i, Ny]))
             phi_up = v >= 0.0 ? phi[i, Ny] : boundary
         else
             phi_up = v >= 0.0 ? phi[i, jB] : phi[i, jT]
