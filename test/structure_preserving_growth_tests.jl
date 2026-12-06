@@ -5,6 +5,7 @@ using EulerianFSI.LogStructureTensor
 using EulerianFSI.Operators: divergence
 using EulerianFSI.TransportConstitutive: resource_sink!
 using EulerianFSI.GrowthModels: growth_source!
+using EulerianFSI.OpenChannelOperators
 
 # Statements verified here are of two kinds. Exact-arithmetic identities of the
 # method are checked with rational arithmetic or to a few rounding errors of
@@ -201,4 +202,261 @@ end
     TC.consumption_coefficient!(d, NoResourceConsumption(), phi_f, c_f, metrics)
     @test all(iszero, d)
     @test_throws ArgumentError TC.consumption_coefficient!(d, consumption, fill(NaN, 4, 4), c_f, metrics)
+end
+
+# ------------------------------------------------------------------------------
+# Open-channel operators
+# ------------------------------------------------------------------------------
+
+const _OC = EulerianFSI.OpenChannelOperators
+const _QQ = Rational{BigInt}
+
+function _uniform_rational_geometry(n)
+    h = big(1) // n
+    return _OC.OpenChannelGeometry(n, n, fill(h, n), fill(h, n), fill(h, n + 1), fill(h, n + 1)), h
+end
+
+"""Reference rows of the manuscript operators on the uniform N x N channel."""
+function _manuscript_rows(n)
+    h = big(1) // n
+    m = n * n
+    unit(k, len) = (v = zeros(_QQ, len); v[k] = 1; v)
+    cell(i, j) = mod1(i, n) + (j - 1) * n
+    Ur(i, j) = unit(cell(i, j), 2m)
+    Vr(i, j) = j == 0 ? zeros(_QQ, 2m) : unit(m + cell(i, j), 2m)
+    # Viscosity fixture of the accepted verification script (0-based index).
+    nu(i, j) = 1 + (1 + (cell(i, j) - 1)^2) // 7
+    function nuq(i, j)
+        js = [t for t in (j, j + 1) if 1 <= t <= n]
+        return sum(nu(a, t) for t in js for a in (i, i - 1)) / (2 * length(js))
+    end
+    X(i, j) = (Ur(i + 1, j) - Ur(i, j)) / h
+    Y(i, j) = (Vr(i, j) - Vr(i, j - 1)) / h
+    function S(i, j)
+        a = j == 0 ? 2 * Ur(i, 1) : j == n ? -2 * Ur(i, n) : Ur(i, j + 1) - Ur(i, j)
+        return (a + Vr(i, j) - Vr(i - 1, j)) / h
+    end
+    D = zeros(_QQ, m, 2m)
+    Hm = zeros(_QQ, 2m, m)
+    L = zeros(_QQ, 2m, 2m)
+    gram = zeros(_QQ, 2m, 2m)
+    for j in 1:n, i in 1:n
+        c = cell(i, j)
+        D[c, :] = X(i, j) + Y(i, j)
+        Hm[c, :] = (unit(c, m) - unit(cell(i - 1, j), m)) / h
+        Hm[m + c, :] = j < n ? (unit(cell(i, j + 1), m) - unit(c, m)) / h : -2 * unit(c, m) / h
+        x, y = X(i, j), Y(i, j)
+        gram .+= 2 * h^2 * nu(i, j) .* (x * x' .+ y * y')
+        u = 2 * (nu(i, j) * x - nu(i - 1, j) * X(i - 1, j)) / h
+        u += j < n ? nuq(i, j) * S(i, j) / h : nuq(i, n) * (-2 * Ur(i, n) + Vr(i, n) - Vr(i - 1, n)) / h^2
+        u -= j > 1 ? nuq(i, j - 1) * S(i, j - 1) / h : 2 * nuq(i, 0) * Ur(i, 1) / h^2
+        L[c, :] = u
+        if j < n
+            v = (nuq(i + 1, j) * S(i + 1, j) - nuq(i, j) * S(i, j)) / h
+            v += 2 * (nu(i, j + 1) * Y(i, j + 1) - nu(i, j) * y) / h
+        else
+            v = 4 * nu(i, n) * (Vr(i, n - 1) - Vr(i, n)) / h^2
+            v += (nuq(i + 1, n) * (Vr(i + 1, n) - Vr(i, n) - 2 * Ur(i + 1, n)) +
+                  nuq(i, n) * (Vr(i - 1, n) - Vr(i, n) + 2 * Ur(i, n))) / h^2
+        end
+        L[m + c, :] = v
+    end
+    for j in 0:n, i in 1:n
+        s = S(i, j)
+        gram .+= h^2 * nuq(i, j) .* (s * s') ./ (j in (0, n) ? 2 : 1)
+    end
+    nu_cells = [nu(i, j) for i in 1:n, j in 1:n]
+    return (; D, H=Hm, L, gram, nu_cells, S, h)
+end
+
+@testset "Open-channel operators: exact adjointness, lift and variable-viscosity work" begin
+    for n in (3, 4, 5)
+        geometry, h = _uniform_rational_geometry(n)
+        ops = build_open_channel_operators(geometry)
+        ref = _manuscript_rows(n)
+        m = n * n
+        D = Matrix(ops.D)
+        Hm = Matrix(ops.H)
+        M = Diagonal(ops.velocity_mass)
+        W = Diagonal(ops.cell_volume)
+        # Divergence, gradient and masses are those of the manuscript.
+        @test D == ref.D
+        @test Hm == ref.H
+        @test ops.velocity_mass == vcat(fill(h^2, 2m - n), fill(h^2 / 2, n))
+        @test ops.cell_volume == fill(h^2, m)
+        # Adjointness M H = -D' W and the explicit lift U = 0,
+        # V_ij = h sum_{l <= j} g_il, which gives D full row rank.
+        @test M * Hm == -transpose(D) * W
+        lift = zeros(_QQ, 2m, m)
+        for j in 1:n, i in 1:n, t in 1:j
+            lift[m + i + (j - 1) * n, i + (t - 1) * n] = h
+        end
+        @test D * lift == Matrix{_QQ}(I, m, m)
+        # D H is invertible; the lift B_D = H (D H)^{-1} and the projection
+        # P = I - B_D D satisfy D B_D = I, P H = 0, D P = 0 and P^2 = P.
+        DH = D * Hm
+        @test det(DH) != 0
+        B = Hm * inv(DH)
+        P = Matrix{_QQ}(I, 2m, 2m) - B * D
+        @test D * B == Matrix{_QQ}(I, m, m)
+        @test iszero(P * Hm) && iszero(D * P) && P * P == P
+        # The viscous operator equals the manuscript rows for a variable
+        # viscosity and satisfies the work identity -M L = Gram form.
+        L = Matrix(build_open_channel_viscous_operator(ops, ref.nu_cells))
+        @test L == ref.L
+        @test -M * L == ref.gram
+        @test -M * L == transpose(-M * L)
+        # Shear rates and corner weights.
+        for j in 0:n, i in 1:n
+            k = i + j * n
+            @test Vector(ops.S[k, :]) == ref.S(i, j)
+            @test ops.corner_weight[k] == (j in (0, n) ? h^2 / 2 : h^2)
+        end
+    end
+end
+
+@testset "Open-channel operators: floating point, layout and existing viscous assembly" begin
+    N = 6
+    grid, metrics = _channel_metrics(N)
+    ops = build_open_channel_operators(metrics)
+    exact = build_open_channel_operators(_uniform_rational_geometry(N)[1])
+    for name in (:D, :H, :X, :Y, :S)
+        @test Matrix(getfield(ops, name)) ≈ Float64.(Matrix(getfield(exact, name))) rtol=4 * eps(Float64)
+    end
+    @test ops.velocity_mass ≈ Float64.(exact.velocity_mass) rtol=4 * eps(Float64)
+    @test ops.cell_volume ≈ Float64.(exact.cell_volume) rtol=4 * eps(Float64)
+
+    # Gather and scatter of the unknowns.
+    seed = Ref(31)
+    rnd() = (seed[] = (1103515245 * seed[] + 12345) % 2^31; seed[] / 2^31 - 0.5)
+    U = [rnd() for i in 1:(N + 1), j in 1:N]
+    U[end, :] .= U[1, :]
+    V = [rnd() for i in 1:N, j in 1:(N + 1)]
+    V[:, 1] .= 0.0
+    u = open_channel_velocity_vector(ops, U, V)
+    U2, V2 = fill(NaN, N + 1, N), fill(NaN, N, N + 1)
+    open_channel_velocity_arrays!(U2, V2, ops, u)
+    @test U2 == U && V2 == V
+    @test reshape(ops.D * u, N, N) ≈ divergence(U, V, metrics) rtol=1e-13
+
+    # L coincides with the compact symmetric-gradient assembly of the existing
+    # operators plus the homogeneous outlet blocks of the open-outlet option
+    # of StructurePreservingSSPIMEX2 (outlet velocities relabelled as
+    # unknowns, affine parts removed).
+    phi = [0.5 * (1 + tanh((0.3 - hypot(x - 0.5, y)) / 0.1)) for x in grid.x_p, y in grid.y_p]
+    nu = zeros(N, N)
+    EulerianFSI.TransportConstitutive.viscosity_field!(nu, HarmonicPhaseViscosity(0.02, 0.5), phi, metrics)
+    L = build_open_channel_viscous_operator(ops, nu)
+    px = Periodic()
+    wall = Dirichlet(0.0)
+    bc_s = BoundaryConditionSetup(px, px, Neumann(0.0), Dirichlet(1.0))
+    old_bcs = FSIBoundaryConditions(
+        BoundaryConditionSetup(px, px, wall, wall),
+        BoundaryConditionSetup(px, px, wall, wall),
+        BoundaryConditionSetup(px, px, Neumann(0.0), Dirichlet(0.0)),
+        BoundaryConditionSetup(px, px, Neumann(0.0), Neumann(0.0)),
+        BoundaryConditionSetup(px, px, Neumann(0.0), Dirichlet(1.0)),
+        (xx=bc_s, yy=bc_s, xy=BoundaryConditionSetup(px, px, Neumann(0.0), Dirichlet(0.0))),
+    )
+    old_models = FSIModels(
+        viscosity=HarmonicPhaseViscosity(0.02, 0.5),
+        tensor_relaxation=NoRelaxation(),
+        elastic_stress=LinearInternalTensorStress(0.5),
+        phase_field_method=PirozzoliUWCDIPhaseField(1.0),
+    )
+    old_context = build_imex_context(metrics, old_bcs, old_models;
+        numerics=IMEXNumerics(scheme=StructurePreservingSSPIMEX2(open_outlet=true),
+                              linear_solvers=LinearSolverOptions(velocity_method=:direct)),
+        use_projection_amg=false)
+    old_work = allocate_imex_workspace(metrics)
+    old_work.viscosity .= nu
+    outlet = EulerianFSI.TimeIntegrationIMEX._outlet_operators(old_work, old_context)
+    OPS = EulerianFSI.Operators
+    gradients = OPS.build_velocity_gradient_operators(metrics, old_bcs.U, old_bcs.V)
+    compact = OPS.build_viscous_operator(metrics, nu, gradients, old_bcs.U, old_bcs.V)
+    @test all(iszero, compact.boundary)
+    x = vcat(vec(U[1:N, :]), vec(V[:, 1:N]))
+    v_gamma = V[:, N + 1]
+    interior = compact.matrix * x .+ outlet.B * v_gamma
+    outlet_rows = outlet.C * x .+ outlet.L * v_gamma
+    Lu = L * u
+    scale = maximum(abs, Lu)
+    nc = N * N
+    @test maximum(abs, Lu[1:nc] .- interior[1:nc]) <= 1e-12 * scale
+    for j in 2:N, i in 1:N
+        @test abs(Lu[nc + i + (j - 2) * N] - interior[nc + i + (j - 1) * N]) <= 1e-12 * scale
+    end
+    @test maximum(abs, Lu[(2nc - N + 1):2nc] .- outlet_rows) <= 1e-12 * scale
+end
+
+@testset "Open-channel operators: unique solvability of the saddle systems" begin
+    # Exact: the saddle matrix is nonsingular for every b >= 0 (no condition
+    # on b nu/h^2), including the projection b = 0.
+    geometry, h = _uniform_rational_geometry(3)
+    ops = build_open_channel_operators(geometry)
+    nu = [big(1) // 50 * (1 + i + 2j) for i in 1:3, j in 1:3]
+    L = build_open_channel_viscous_operator(ops, nu)
+    for b in (big(0) // 1, big(1) // 1000, big(10)^6 // 1)
+        @test det(Matrix(build_open_channel_saddle_matrix(ops, L, b, big(1) // 100))) != 0
+    end
+    # Floating point: residuals of a direct solve for b nu/h^2 up to 1e6.
+    N = 8
+    _, metrics = _channel_metrics(N)
+    ops = build_open_channel_operators(metrics)
+    seed = Ref(5)
+    rnd() = (seed[] = (1103515245 * seed[] + 12345) % 2^31; seed[] / 2^31 - 0.5)
+    nu = [0.01 + 0.5 * (rnd() + 0.5) for i in 1:N, j in 1:N]
+    L = build_open_channel_viscous_operator(ops, nu)
+    r = [rnd() for _ in 1:(2N * N)]
+    g = [rnd() for _ in 1:(N * N)]
+    for (b, gamma) in ((0.0, 1.0), (1e-3, 1e-3), (1e-3 / 2, 1e-3), (1e6 / (0.5 * N^2), 1.0))
+        K = build_open_channel_saddle_matrix(ops, L, b, gamma)
+        x = lu(K) \ vcat(r, g)
+        u, p = x[1:(2N * N)], x[(2N * N + 1):end]
+        @test maximum(abs, ops.D * u .- g) <= 1e-10 * max(1.0, maximum(abs, g))
+        @test maximum(abs, u .- b .* (L * u) .+ gamma .* (ops.H * p) .- r) <=
+              1e-9 * max(1.0, b * maximum(abs, L * u))
+        @test all(iszero, lu(K) \ zeros(size(K, 1)))
+    end
+    @test_throws ArgumentError build_open_channel_saddle_matrix(ops, L, -1.0, 1.0)
+    @test_throws ArgumentError build_open_channel_saddle_matrix(ops, L, 1.0, 0.0)
+    @test_throws ArgumentError build_open_channel_viscous_operator(ops, zeros(N, N))
+end
+
+@testset "Open-channel operators: outlet traction load" begin
+    n = 4
+    geometry, h = _uniform_rational_geometry(n)
+    ops = build_open_channel_operators(geometry)
+    nu = [1 + big(i + 3j) // 11 for i in 1:n, j in 1:n]
+    G = [big(2i - j) // 5 for i in 1:n, j in 1:n]
+    p_gamma = [big(i) // 3 - 1 for i in 1:n]
+    EX(z) = top_boundary_extrapolation(ops, z)
+    @test EX(G) == [(3G[i, n] - G[i, n - 1]) / 2 for i in 1:n]
+    load = open_channel_outlet_traction_load(ops, nu, G, p_gamma)
+    @test load == (4 .* EX(nu .* G) .- 2 .* p_gamma) ./ h
+    # Exact trace increment against the frozen-viscosity variant 2 nu_N EX(G).
+    @test 4 .* (EX(nu .* G) .- nu[:, n] .* EX(G)) == 2 .* (nu[:, n] .- nu[:, n - 1]) .* G[:, n - 1]
+
+    # Boundary Taylor terms: with u = 0 on Gamma, d_y v = G there and the
+    # normal viscous difference (2 EX(nu G) - 2 nu_N Y_N)/(h/2) of the outlet
+    # half cell approximates d_y(2 nu d_y v) = 12 at y = 1 with an O(h) error
+    # for nu = 1 + y^2, G = 1 + y; the frozen-viscosity variant leaves the
+    # residual -2 nu' G = -8.
+    residuals = _QQ[]
+    variants = _QQ[]
+    for n in (8, 16, 32, 64)
+        geometry, h = _uniform_rational_geometry(n)
+        column = build_open_channel_operators(
+            _OC.OpenChannelGeometry(1, n, [h], fill(h, n), fill(h, 2), fill(h, n + 1))
+        )
+        yc = [(j - big(1) // 2) * h for j in 1:n]
+        nu_c = reshape(1 .+ yc .^ 2, 1, n)
+        G_c = reshape(1 .+ yc, 1, n)
+        YN = 2 - h / 2                             # cell average of G over the top cell
+        load = top_boundary_extrapolation(column, nu_c .* G_c)[1]
+        push!(residuals, (2 * load - 2 * nu_c[n] * YN) / (h / 2) - 12)
+        push!(variants, (2 * nu_c[n] * top_boundary_extrapolation(column, G_c)[1] - 2 * nu_c[n] * YN) / (h / 2) - 12)
+    end
+    @test all(1.9 .< residuals[1:3] ./ residuals[2:4] .< 2.1)
+    @test abs(Float64(variants[end]) + 8) < 0.1
 end
