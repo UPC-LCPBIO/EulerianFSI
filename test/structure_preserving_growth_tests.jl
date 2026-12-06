@@ -3,6 +3,8 @@ using LinearAlgebra
 using EulerianFSI
 using EulerianFSI.LogStructureTensor
 using EulerianFSI.Operators: divergence
+using EulerianFSI.TransportConstitutive: resource_sink!
+using EulerianFSI.GrowthModels: growth_source!
 
 # Statements verified here are of two kinds. Exact-arithmetic identities of the
 # method are checked with rational arithmetic or to a few rounding errors of
@@ -154,4 +156,49 @@ end
     scale = sqrt((1 + delta^2) * (b^2 + c^2) + delta^4)
     @test all(nx[i, j] ≈ b / scale for i in 3:(N - 1), j in 2:(N - 1))
     @test all(ny[i, j] ≈ c / scale for i in 2:(N - 1), j in 3:(N - 1))
+end
+
+@testset "Growth derivatives and frozen consumption coefficient" begin
+    GM = EulerianFSI.GrowthModels
+    TC = EulerianFSI.TransportConstitutive
+    # Exact rational identities for G = phi g c/(K + c): G is linear in phi,
+    # and the difference quotient in c satisfies
+    # [G(c + k) - G(c)]/k * (K + c + k)/(K + c) = G_c exactly.
+    model = SaturatingResourceGrowth(big(7) // 5, big(1) // 3)
+    phi = [big(0) // 1, big(1) // 4, big(1) // 1, big(5) // 7]
+    c = [big(0) // 1, big(2) // 9, big(3) // 1, big(1) // 11]
+    G = similar(phi)
+    Gphi = similar(phi)
+    Gc = similar(phi)
+    growth_source!(G, model, phi, c)
+    GM.growth_source_derivatives!(Gphi, Gc, model, phi, c)
+    @test Gphi .* phi == G
+    k = big(1) // 13
+    Gk = similar(phi)
+    growth_source!(Gk, model, phi, c .+ k)
+    K = model.half_saturation
+    @test (Gk .- G) ./ k .* (K .+ c .+ k) ./ (K .+ c) == Gc
+    @test Gphi == model.rate .* c ./ (K .+ c)
+    @test Gc == model.rate .* phi .* K ./ (K .+ c) .^ 2
+
+    GM.growth_source_derivatives!(Gphi, Gc, NoGrowth(), phi, c)
+    @test all(iszero, Gphi) && all(iszero, Gc)
+    @test_throws DimensionMismatch GM.growth_source_derivatives!(zeros(3), zeros(4), model, zeros(4), zeros(4))
+
+    # d(phi, c) = c_max phi/(K_C + c) is the frozen coefficient of the sink
+    # c_max phi c/(K_C + c), finite and non-negative for phi, c >= 0.
+    _, metrics = _channel_metrics(4)
+    phi_f = [0.0 0.2 1.0 0.5; 0.3 0.0 0.9 1.0; 0.1 0.6 0.0 0.4; 1.0 1.0 0.25 0.75]
+    c_f = [0.0 1.0 2.5 0.1; 0.0 3.0 0.0 1e-12; 5.0 0.2 0.7 0.0; 0.3 0.0 1.0 4.0]
+    consumption = SaturatingResourceConsumption(0.8, 0.25)
+    d = zeros(4, 4)
+    sink = zeros(4, 4)
+    TC.consumption_coefficient!(d, consumption, phi_f, c_f, metrics)
+    resource_sink!(sink, consumption, phi_f, c_f, metrics)
+    @test all(d .>= 0.0) && all(isfinite, d)
+    @test d ≈ 0.8 .* phi_f ./ (0.25 .+ c_f) rtol=2 * eps(Float64)
+    @test d .* c_f ≈ sink rtol=4 * eps(Float64)
+    TC.consumption_coefficient!(d, NoResourceConsumption(), phi_f, c_f, metrics)
+    @test all(iszero, d)
+    @test_throws ArgumentError TC.consumption_coefficient!(d, consumption, fill(NaN, 4, 4), c_f, metrics)
 end

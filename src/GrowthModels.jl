@@ -37,6 +37,7 @@ export AbstractGrowthSource,
        IsotropicGrowthTensor,
        DirectionalGrowthTensor,
        growth_source!,
+       growth_source_derivatives!,
        growth_tensor!,
        growth_diagnostics
 
@@ -247,6 +248,56 @@ function growth_source!(
     half_saturation = model.half_saturation
     @. G = rate * phi * resource / (half_saturation + resource)
     return G
+end
+
+raw"""
+    growth_source_derivatives!(G_phi, G_resource, model, phi, resource)
+
+Evaluate in-place the partial derivatives of the volumetric source with respect
+to the indicator and to the resource,
+
+G_\phi = \frac{\partial G}{\partial\phi},\qquad
+G_c = \frac{\partial G}{\partial c}.
+
+For `SaturatingResourceGrowth`, `G = phi g_max c/(K_G + c)` gives
+
+G_\phi = g_{\max}\,\frac{c}{K_G+c},\qquad
+G_c = g_{\max}\,\frac{\phi\,K_G}{(K_G+c)^2}.
+
+They enter the time derivative of the growth constraint,
+`dG/dt = G_phi dphi/dt + G_c dc/dt`, and hence the diagnostic pressure of a
+scheme that imposes `div(v) = G` at every stage. No clipping is applied.
+"""
+function growth_source_derivatives!(
+    G_phi,
+    G_resource,
+    ::NoGrowth,
+    phi,
+    resource=nothing,
+)
+    _validate_output_shape(G_phi, phi, "G_phi", "phi")
+    _validate_output_shape(G_resource, phi, "G_resource", "phi")
+    fill!(G_phi, zero(eltype(G_phi)))
+    fill!(G_resource, zero(eltype(G_resource)))
+    return G_phi, G_resource
+end
+
+function growth_source_derivatives!(
+    G_phi,
+    G_resource,
+    model::SaturatingResourceGrowth,
+    phi,
+    resource,
+)
+    _validate_output_shape(G_phi, phi, "G_phi", "phi")
+    _validate_output_shape(G_resource, phi, "G_resource", "phi")
+    _validate_output_shape(resource, phi, "resource", "phi")
+
+    rate = model.rate
+    half_saturation = model.half_saturation
+    @. G_phi = rate * resource / (half_saturation + resource)
+    @. G_resource = rate * phi * half_saturation / (half_saturation + resource)^2
+    return G_phi, G_resource
 end
 
 # ==============================================================================

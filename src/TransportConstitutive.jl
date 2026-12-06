@@ -36,6 +36,7 @@ export AbstractViscosityModel,
        NoResourceConsumption,
        SaturatingResourceConsumption,
        resource_sink!,
+       consumption_coefficient!,
        AbstractBodyForce,
        NoBodyForce,
        ConstantBodyForce,
@@ -294,6 +295,41 @@ function resource_sink!(output, model::SaturatingResourceConsumption, phi, resou
     @. output = rate * phi * resource / (K + resource)
     all(isfinite, output) || throw(ArgumentError(
         "Evaluated resource sink contains non-finite values."
+    ))
+    return output
+end
+
+raw"""
+    consumption_coefficient!(output, model, phi, resource, metrics)
+
+Frozen linear consumption coefficient `d` with `resource_sink = d * resource`:
+
+d(\phi,c) = c_{\max}\,\frac{\phi}{K_C+c}
+
+for `SaturatingResourceConsumption`, and `d = 0` for `NoResourceConsumption`.
+A linearly implicit resource update evaluates `d` at a frozen state and
+applies it to the transported concentration, which keeps each resource solve
+linear. For `phi >= 0` and `resource >= 0` the coefficient is finite and
+non-negative. No clipping is applied.
+"""
+function consumption_coefficient!(output, ::NoResourceConsumption, phi, resource, metrics::MeshMetrics)
+    _validate_output_shape(output, metrics, "consumption coefficient output")
+    _validate_center_field(phi, metrics, "phi")
+    _validate_center_field(resource, metrics, "resource")
+    fill!(output, 0.0)
+    return output
+end
+
+function consumption_coefficient!(output, model::SaturatingResourceConsumption, phi, resource, metrics::MeshMetrics)
+    _validate_output_shape(output, metrics, "consumption coefficient output")
+    _validate_center_field(phi, metrics, "phi")
+    _validate_center_field(resource, metrics, "resource")
+
+    rate = Float64(model.rate)
+    K = Float64(model.half_saturation)
+    @. output = rate * phi / (K + resource)
+    all(isfinite, output) || throw(ArgumentError(
+        "Evaluated consumption coefficient contains non-finite values."
     ))
     return output
 end
