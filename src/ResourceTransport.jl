@@ -388,13 +388,14 @@ zero diffusive flux (`nothing`) or `T_f = |f| D_K/delta` with `delta` the
 distance from the centre to the boundary for Dirichlet data
 (`bottom_dirichlet`, `top_dirichlet`, one value per column). The consumption
 `consumption[K] * y_K` is linear in `y` with a frozen coefficient (see
-`TransportConstitutive.consumption_coefficient!`).
+`TransportConstitutive.consumption_coefficient!`), which is non-negative at
+admissible states; it is used as evaluated, without clipping.
 
 `diffusivity` is the evaluated coefficient of the equation being solved, so a
-scaling such as `1/Pe` enters only through it. `A` has non-negative
-off-diagonal entries and non-positive column sums, and `s >= 0` for
-non-negative data; every interior face contributes opposite entries to the
-same column.
+scaling such as `1/Pe` enters only through it. For a non-negative consumption
+coefficient and non-negative data, `A` has non-negative off-diagonal entries
+and non-positive column sums, and `s >= 0`; every interior face contributes
+opposite entries to the same column.
 """
 function assemble_resource_mass_operator(
     metrics::MeshMetrics,
@@ -426,8 +427,8 @@ function assemble_resource_mass_operator(
     all(x -> isfinite(x) && x > 0, diffusivity) || throw(ArgumentError(
         "The resource operator requires finite, strictly positive diffusivities."
     ))
-    all(x -> isfinite(x) && x >= 0, consumption) || throw(ArgumentError(
-        "The consumption coefficient must be finite and non-negative."
+    all(isfinite, consumption) || throw(ArgumentError(
+        "The consumption coefficient must be finite."
     ))
     all(iszero, view(V, :, 1)) || throw(ArgumentError(
         "The wall velocity V[:, 1] must vanish on Gamma_0."

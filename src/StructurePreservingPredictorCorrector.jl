@@ -137,27 +137,29 @@ function _check_nonnegative(values, name::AbstractString)
 end
 
 raw"""
-Trace-free logarithm of an admissible inflow tensor. The tensor must be finite,
+Trace-free logarithm of an admissible tensor. The tensor must be finite,
 symmetric positive definite and unimodular to rounding,
 `|det sigma - 1| <= 64 eps ||sigma||_F^2`, so that the discarded trace
 `log(det sigma)/2` is at rounding level; otherwise an `ArgumentError`
-reporting the determinant is thrown.
+naming `name` and reporting the determinant is thrown.
 """
-function _psi_inflow_value(sxx::Float64, syy::Float64, sxy::Float64)
+function _unimodular_log(sxx::Float64, syy::Float64, sxy::Float64, name::AbstractString)
     (isfinite(sxx) && isfinite(syy) && isfinite(sxy)) || throw(ArgumentError(
-        "sigma_inflow must be finite."
+        "$name must be finite."
     ))
     determinant = sxx * syy - sxy * sxy
     (sxx > 0.0 && determinant > 0.0) || throw(ArgumentError(
-        "sigma_inflow must be symmetric positive definite; got (xx, yy, xy) = ($sxx, $syy, $sxy)."
+        "$name must be symmetric positive definite; got (xx, yy, xy) = ($sxx, $syy, $sxy)."
     ))
     frobenius2 = sxx * sxx + syy * syy + 2.0 * sxy * sxy
     abs(determinant - 1.0) <= 64 * eps(Float64) * frobenius2 || throw(ArgumentError(
-        "sigma_inflow must be unimodular (det = 1); got det = $determinant. " *
-        "Inadmissible inflow tensors are not normalized."
+        "$name must be unimodular (det = 1); got det = $determinant. " *
+        "Inadmissible tensors are not normalized."
     ))
     return psi_from_sigma(sxx, syy, sxy)
 end
+
+_psi_inflow_value(sxx::Float64, syy::Float64, sxy::Float64) = _unimodular_log(sxx, syy, sxy, "sigma_inflow")
 
 """Column centres of the channel, with the origin of the domain at x = 0."""
 function _column_centres(metrics::MeshMetrics)
@@ -286,4 +288,706 @@ function _validate_open_channel_boundary_conditions(bcs::FSIBoundaryConditions, 
         end
     end
     return nothing
+end
+
+# ==============================================================================
+# SCHEME
+# ==============================================================================
+
+raw"""
+    StructurePreservingPredictorCorrector(; boundary=OpenChannelBoundaryData(),
+                                          cfl_max=1.0, max_rejections=30)
+
+Linearly implicit predictor-corrector for an x-periodic channel with a no-slip
+wall `Gamma_0` at `y = 0` and an open boundary `Gamma` at `y = 1`, with
+resource-driven isotropic growth. The discrete state is
+`Y = (phi, Psi, c, u)`: the indicator `phi`, the trace-free logarithm
+`Psi = log B = [p q; q -p]` of the elastic tensor, the resource `c` (advanced
+in mass form `m = W c`) and the MAC velocity `u`, whose unknowns include the
+normal velocities on `Gamma` (see `OpenChannelOperators`). One step from a
+compatible state `Y^n` (`D u^n = G^n`) at `t^n` is:
+
+1. Reject with `InadmissibleTimeStep` (stage 1) if `C_h(u^n, dt) > cfl_max`,
+   before any evaluation or solve.
+2. Evaluate at `(Y^n, t^n)` the tendencies `R^n`, `J^n`, the resource operator
+   `(A^n, s^n)`, `lambda^n = max_K(-A^n_KK)`, the explicit acceleration `E^n`
+   and `L^n u^n`.
+3. Predictor: `phi~ = phi^n + dt R^n`, `Psi~ = Psi^n + dt J^n`,
+   `(I - dt A^n) m~ = m^n + dt s^n`, and the saddle-point system
+   `(I - dt L~) u~ + dt H p~ = u^n + dt E^n`, `D u~ = G(phi~, c~)`, with
+   `L~ = L(phi~)`.
+4. Reject with `InadmissibleTimeStep` (stage 2) if `C_h(u~, dt) > cfl_max`.
+5. Evaluate `R~`, `J~`, `(A~, s~)` and `E~` at `(Y~, t^{n+1})`.
+6. Corrector: Heun's method for `phi` and `Psi`;
+   `(I - dt theta A~) m^{n+1} = (I + dt (1 - theta) A^n) m^n +
+   dt [(1 - theta) s^n + theta s~]` with `theta = 1/2` if `dt lambda^n <= 2`
+   and `theta = 1 - 1/(dt lambda^n)` otherwise; and
+   `(I - dt/2 L~) u^{n+1} + dt H p_bar = u^n + dt/2 (E^n + E~ + L^n u^n)`,
+   `D u^{n+1} = G(phi^{n+1}, c^{n+1})`.
+7. Commit `Y^{n+1}` atomically. The multipliers `p~` and `p_bar` are local to
+   the step and are discarded; no pressure history is kept. The pressure is
+   the diagnostic pressure evaluated from the state.
+
+Operators. `R` is the UWCDI flux divergence with the realized-divergence
+source `phi (D u)`; `J` is the Koren (`kappa = 1/3`) transport of `Psi` plus
+the exact log kinematics with `L_e = grad_h u - G/2 I`; `A` is the resource
+operator of `ResourceTransport.assemble_resource_mass_operator`; `L(phi)` is
+the homogeneous viscous operator of `OpenChannelOperators`; and
+`E = -C_h(u) + G_face u + D_h(T) + f(t) + E_Gamma` with the cellwise stress
+`T = phi/Ca (exp(Psi) - I) - nu G I`, the conservative convection `C_h` (with
+the half-cell row on `Gamma`), the body force `f` and the open-boundary load
+`E_Gamma` (`open_channel_outlet_traction_load`), which carries the traction
+`2 EX(nu G)` and the pressure datum `p_Gamma` and enters only through `E`.
+Inflow data `phi_in`, `Psi_in` and `c_in` enter only through donor and face
+values, and the diffusive resource data only through `s`. All linear systems
+are solved with sparse direct factorizations; `LinearSolverOptions` and the
+projection settings of `IMEXNumerics` are not used.
+
+Elastic state. The logarithm `Psi`, held in the workspace, is the
+authoritative elastic state; `state.sigma_*` are written as `exp(Psi)` at
+each accepted step and are an output. `Psi` is reconstructed from
+`state.sigma_*` only for a fresh workspace or when `state.sigma_*` differ from
+the tensors last written by the scheme, and only for symmetric positive
+definite tensors that are unimodular to rounding.
+
+Closures and dimensionless groups. Each group enters exactly once, through
+its closure:
+
+| closure                | model                                                   |
+|:-----------------------|:--------------------------------------------------------|
+| `viscosity`            | `HarmonicPhaseViscosity(1/Re, Lambda_mu/Re)` or `ConstantViscosity(1/Re)` |
+| `diffusivity`          | `HarmonicPhaseDiffusivity(1/Pe, Lambda_D/Pe)` or `ConstantDiffusivity(1/Pe)` |
+| `elastic_stress`       | `LinearInternalTensorStress(1/Ca)` or `NoElasticStress()` |
+| `growth_source`        | `SaturatingResourceGrowth(Da_g, K_G)`, `Da_g >= 0`, or `NoGrowth()` |
+| `resource_consumption` | `SaturatingResourceConsumption(Da_c, K_C)` or `NoResourceConsumption()` |
+| `phase_field_method`   | `PirozzoliUWCDIPhaseField(alpha; normal_reconstruction=:standard)` |
+
+with `IsotropicGrowthTensor()`, `NoRelaxation()`, `NoCapillarity()`, any body
+force and `structure_extension = NoStructureExtension()`. The compression
+parameter `alpha >= 1` is `alpha_h`; `alpha = N = 1/h` gives the consistent
+choice, while the structural properties hold for every `alpha >= 1`.
+Boundary data are owned by `boundary` (see `OpenChannelBoundaryData`), and
+the boundary conditions must be `open_channel_boundary_conditions(boundary)`.
+
+Verified configuration. The scheme is accepted only on the unit square,
+periodic in `x`, on a uniform `N x N` grid with `N >= 3`, which is the
+configuration of its analysis. For this configuration, in exact arithmetic
+with exact solves, the following are established: unique solvability of the
+saddle-point systems for every `dt`; `Psi` finite and trace-free, so that
+`exp(Psi)` is symmetric positive definite and unimodular; `0 <= phi <= 1` for
+every accepted step (both Courant tests); `c >= 0` for every `dt`; discrete
+balances of the indicator, its complement, the mixture volume and the
+resource; and fixed-grid second-order accuracy in time, including the
+diagnostic pressure, for steps with `theta = 1/2`. In floating point these
+hold to rounding, and the computed entries of `exp(Psi)` lose relative
+accuracy as `|Psi|` grows (see `PredictorCorrectorStepReport`). Rectangular,
+anisotropic or non-uniform grids and other boundary configurations are
+representable by the operators but are not verified and are refused.
+"""
+struct StructurePreservingPredictorCorrector{B<:OpenChannelBoundaryData}
+    boundary::B
+    cfl_max::Float64
+    max_rejections::Int
+
+    function StructurePreservingPredictorCorrector(;
+        boundary::OpenChannelBoundaryData = OpenChannelBoundaryData(),
+        cfl_max::Real = 1.0,
+        max_rejections::Integer = 30,
+    )
+        (isfinite(cfl_max) && 0 < cfl_max <= 1) || throw(ArgumentError(
+            "cfl_max must be finite and lie in (0, 1]."
+        ))
+        max_rejections >= 0 || throw(ArgumentError("max_rejections must be non-negative."))
+        return new{typeof(boundary)}(boundary, Float64(cfl_max), Int(max_rejections))
+    end
+end
+
+"""
+    PredictorCorrectorStepReport
+
+Diagnostics of one accepted step of `StructurePreservingPredictorCorrector`.
+With `<y> = sum_K |K| y_K`, `Bnd(.)` the integrated outward flux through
+`Gamma_0` and `Gamma`, and `j = 0, 1` the evaluations at `(Y^n, t^n)` and
+`(Y~, t^{n+1})`:
+
+- `transport_cfl`, `provisional_transport_cfl`: `C_h(u^n, dt)` and `C_h(u~, dt)`;
+- `theta`, `dt_lambda`: the resource corrector weight and `dt lambda^n`;
+  `theta > 1/2` marks a first-order resource update;
+- `minimum_phi`, `maximum_phi`, `minimum_resource`: ranges at `t^{n+1}`;
+  `minimum_provisional_phi`, `maximum_provisional_phi`,
+  `minimum_provisional_resource`: ranges of the predictor;
+- `initial_constraint_linf`, `provisional_constraint_linf`, `constraint_linf`:
+  `max |D u - G|` for `u^n`, `u~` and `u^{n+1}`;
+- `phase_balance_defect`: `<phi^{n+1}> - <phi^n> - dt/2 sum_j (<phi_j G_j> - Bnd(F_j))`
+  with the UWCDI fluxes `F_j`;
+- `complement_balance_defect`: the same for `1 - phi` with the fluxes `u_j - F_j`;
+- `mixture_balance_defect`: the largest `|Bnd(u) - <G>|` over `u^n`, `u~`, `u^{n+1}`;
+- `resource_balance_defect`: `<c^{n+1}> - <c^n> + dt sum_j w_j (<d_j y_j> + Bnd(Phi_j(y_j)))`
+  with `(w_0, w_1) = (1 - theta, theta)` and `(y_0, y_1) = (c^n, c^{n+1})`;
+- `maximum_log_tensor_norm`: `r_max = max_K |Psi_K|`, `|Psi| = sqrt(p^2 + q^2)`, at `t^{n+1}`;
+- `minimum_sigma_eigenvalue`, `maximum_abs_sigma_determinant_error`,
+  `non_spd_cells`: diagnostics of the stored Float64 components of
+  `exp(Psi^{n+1})`, whose relative errors in `det` and in the smaller
+  eigenvalue are of size `eps exp(2 r_max)`;
+- `psi_reconstructed`: whether `Psi^n` was reconstructed from `state.sigma_*`.
+
+The balance defects vanish in exact arithmetic; in floating point they are at
+rounding level. No stage multiplier is reported.
+"""
+struct PredictorCorrectorStepReport
+    transport_cfl::Float64
+    provisional_transport_cfl::Float64
+    theta::Float64
+    dt_lambda::Float64
+    minimum_phi::Float64
+    maximum_phi::Float64
+    minimum_provisional_phi::Float64
+    maximum_provisional_phi::Float64
+    minimum_resource::Float64
+    minimum_provisional_resource::Float64
+    initial_constraint_linf::Float64
+    provisional_constraint_linf::Float64
+    constraint_linf::Float64
+    phase_balance_defect::Float64
+    complement_balance_defect::Float64
+    mixture_balance_defect::Float64
+    resource_balance_defect::Float64
+    maximum_log_tensor_norm::Float64
+    minimum_sigma_eigenvalue::Float64
+    maximum_abs_sigma_determinant_error::Float64
+    non_spd_cells::Int
+    psi_reconstructed::Bool
+end
+
+# ==============================================================================
+# CONFIGURATION
+# ==============================================================================
+
+const _PC_NAME = "StructurePreservingPredictorCorrector"
+
+function _validate_predictor_corrector_geometry(metrics::MeshMetrics)
+    refuse(reason) = throw(ArgumentError(
+        "$_PC_NAME: $reason The verified configuration is the unit square, periodic in x, " *
+        "with a wall at y = 0 and an open boundary at y = 1, on a uniform N x N grid with N >= 3; " *
+        "other configurations are not verified."
+    ))
+    (metrics.periodic_x && !metrics.periodic_y) || refuse("the grid must be periodic in x and bounded in y.")
+    N = metrics.Nx
+    (metrics.Ny == N && N >= 3) || refuse("the grid has $(metrics.Nx) x $(metrics.Ny) cells.")
+    tolerance = 64 * eps(Float64)
+    (abs(metrics.Lx - 1.0) <= tolerance && abs(metrics.Ly - 1.0) <= tolerance) ||
+        refuse("the domain is $(metrics.Lx) x $(metrics.Ly).")
+    h = 1.0 / N
+    uniform(spacings) = all(x -> abs(x - h) <= tolerance * h, spacings)
+    (uniform(metrics.dx_c) && uniform(metrics.dy_c) && uniform(metrics.dx_f) && uniform(metrics.dy_f)) ||
+        refuse("the grid spacing is not uniform.")
+    return nothing
+end
+
+function _validate_predictor_corrector_models(models::FSIModels, numerics::IMEXNumerics)
+    refuse(what, received) = throw(ArgumentError(
+        "$_PC_NAME requires $what; received $(typeof(received))."
+    ))
+    pf = models.phase_field_method
+    (pf isa PirozzoliUWCDIPhaseField && pf.normal_reconstruction === :standard) ||
+        refuse("PirozzoliUWCDIPhaseField with normal_reconstruction = :standard", pf)
+    models.growth_tensor isa IsotropicGrowthTensor || refuse("IsotropicGrowthTensor", models.growth_tensor)
+    gs = models.growth_source
+    gs isa Union{NoGrowth,SaturatingResourceGrowth} || refuse("NoGrowth or SaturatingResourceGrowth", gs)
+    (gs isa NoGrowth || gs.rate >= 0) || throw(ArgumentError(
+        "$_PC_NAME requires a non-negative growth rate Da_g."
+    ))
+    models.resource_consumption isa Union{NoResourceConsumption,SaturatingResourceConsumption} ||
+        refuse("NoResourceConsumption or SaturatingResourceConsumption", models.resource_consumption)
+    models.viscosity isa Union{ConstantViscosity,HarmonicPhaseViscosity} ||
+        refuse("ConstantViscosity or HarmonicPhaseViscosity", models.viscosity)
+    models.diffusivity isa Union{ConstantDiffusivity,HarmonicPhaseDiffusivity} ||
+        refuse("ConstantDiffusivity or HarmonicPhaseDiffusivity", models.diffusivity)
+    models.elastic_stress isa Union{NoElasticStress,LinearInternalTensorStress} ||
+        refuse("NoElasticStress or LinearInternalTensorStress", models.elastic_stress)
+    models.tensor_relaxation isa NoRelaxation || refuse("NoRelaxation", models.tensor_relaxation)
+    models.capillarity isa NoCapillarity || refuse("NoCapillarity", models.capillarity)
+    numerics.structure_extension isa NoStructureExtension ||
+        refuse("NoStructureExtension", numerics.structure_extension)
+    return nothing
+end
+
+"""
+Single gate of `StructurePreservingPredictorCorrector`: geometry, boundary
+conditions and closures must form the verified configuration.
+"""
+function _validate_predictor_corrector_configuration(metrics, bcs, models, numerics)
+    scheme = numerics.scheme
+    _validate_predictor_corrector_geometry(metrics)
+    _validate_open_channel_boundary_conditions(bcs, scheme.boundary)
+    _validate_predictor_corrector_models(models, numerics)
+    return nothing
+end
+
+function _build_predictor_corrector_context(metrics, bcs, models, numerics)
+    _validate_predictor_corrector_configuration(metrics, bcs, models, numerics)
+    operators = build_open_channel_operators(metrics)
+    return IMEXContext(metrics, bcs, models, numerics, nothing, nothing, operators)
+end
+
+"""
+    build_imex_context(metrics, models; numerics)
+
+Context of a scheme that owns its boundary data, such as
+`StructurePreservingPredictorCorrector`: the boundary conditions are derived
+from the scheme with `open_channel_boundary_conditions`.
+"""
+function build_imex_context(metrics::MeshMetrics, models::FSIModels; numerics::IMEXNumerics)
+    numerics.scheme isa StructurePreservingPredictorCorrector || throw(ArgumentError(
+        "build_imex_context(metrics, models; numerics) requires a scheme that owns its boundary data, " *
+        "such as StructurePreservingPredictorCorrector; pass the boundary conditions otherwise."
+    ))
+    bcs = open_channel_boundary_conditions(numerics.scheme.boundary)
+    return build_imex_context(metrics, bcs, models; numerics=numerics)
+end
+
+# ==============================================================================
+# EVALUATIONS AT A FREEZE
+# ==============================================================================
+
+_pc_elastic_coefficient(::NoElasticStress) = 0.0
+_pc_elastic_coefficient(model::LinearInternalTensorStress) = Float64(model.coefficient)
+
+"""
+Cellwise stress `T = phi c_e (exp(Psi) - I) - nu G I`, with `c_e = 1/Ca` the
+coefficient of the elastic-stress closure; `exp(Psi) - I` is evaluated from
+`Psi` without cancellation.
+"""
+function _pc_cell_stress(phi, psi_p, psi_q, G, nu, elastic_stress)
+    coefficient = _pc_elastic_coefficient(elastic_stress)
+    Txx = similar(G, Float64)
+    Tyy = similar(G, Float64)
+    Txy = similar(G, Float64)
+    @inbounds for k in eachindex(G)
+        exx, eyy, exy = elastic_strain_from_psi(Float64(psi_p[k]), Float64(psi_q[k]))
+        weight = Float64(phi[k]) * coefficient
+        spherical = nu[k] * G[k]
+        Txx[k] = weight * exx - spherical
+        Tyy[k] = weight * eyy - spherical
+        Txy[k] = weight * exy
+    end
+    return Txx, Tyy, Txy
+end
+
+"""
+Explicit acceleration `E = -C_h(u) + G_face u + D_h(T) + f(t) + E_Gamma` as a
+velocity vector. The interior rows use the conservative convection and the
+stress divergence of the repository; the outlet rows use the half-cell
+convection `(V_N^2 - Vbar_N^2)/(h/2)` and `G_N V_N`.
+"""
+function _pc_explicit_acceleration(phi, psi_p, psi_q, G, nu, U, V, t::Float64, p_gamma, context::IMEXContext)
+    metrics = context.metrics
+    models = context.models
+    ops = context.scheme_operators
+    Nx, Ny = metrics.Nx, metrics.Ny
+
+    Cu, Cv = conservative_convection(U, V, metrics, context.bcs.U, context.bcs.V)
+    Txx, Tyy, Txy = _pc_cell_stress(phi, psi_p, psi_q, G, nu, models.elastic_stress)
+    Su, Sv = symmetric_stress_divergence(Txx, Tyy, Txy, metrics)
+    fu = zeros(Float64, Nx + 1, Ny)
+    fv = zeros(Float64, Nx, Ny + 1)
+    body_force!(fu, fv, models.body_force, t, metrics)
+    load = open_channel_outlet_traction_load(ops, nu, G, p_gamma)
+
+    Eu = zeros(Float64, Nx + 1, Ny)
+    Ev = zeros(Float64, Nx, Ny + 1)
+    half = metrics.dy_f[Ny + 1] / 2
+    @inbounds for j in 1:Ny, i in 1:Nx
+        im = mod1(i - 1, Nx)
+        Gx = metrics.wL_c2fx[i] * G[im, j] + metrics.wR_c2fx[i] * G[i, j]
+        Eu[i, j] = -Cu[i, j] + Gx * U[i, j] + Su[i, j] + fu[i, j]
+        if j < Ny
+            Gy = metrics.wB_c2fy[j + 1] * G[i, j] + metrics.wT_c2fy[j + 1] * G[i, j + 1]
+            Ev[i, j + 1] = -Cv[i, j + 1] + Gy * V[i, j + 1] + Sv[i, j + 1] + fv[i, j + 1]
+        else
+            v_bar = metrics.wB_f2cy[Ny] * V[i, Ny] + metrics.wT_f2cy[Ny] * V[i, Ny + 1]
+            convection = (V[i, Ny + 1]^2 - v_bar^2) / half
+            Ev[i, Ny + 1] = -convection + G[i, Ny] * V[i, Ny + 1] + Sv[i, Ny + 1] + fv[i, Ny + 1] + load[i]
+        end
+    end
+    return open_channel_velocity_vector(ops, Eu, Ev)
+end
+
+"""
+All frozen quantities of one evaluation at the state
+`(phi, Psi = (psi_p, psi_q), c, u = (U, V))` and time `t`; see
+`StructurePreservingPredictorCorrector`. The boundary data are sampled once,
+at `t`.
+"""
+function _pc_freeze(phi, psi_p, psi_q, resource, U, V, t::Float64, context::IMEXContext)
+    metrics = context.metrics
+    models = context.models
+    ops = context.scheme_operators
+    Nx, Ny = metrics.Nx, metrics.Ny
+    samples = _open_channel_samples(context.numerics.scheme.boundary, metrics, t)
+    px = Periodic()
+    bc_phi = BoundaryConditionSetup(px, px, Neumann(0.0), AdvectiveOutflow(samples.phi_inflow))
+    bc_p = BoundaryConditionSetup(px, px, Neumann(0.0), Dirichlet(samples.psi_p_inflow))
+    bc_q = BoundaryConditionSetup(px, px, Neumann(0.0), Dirichlet(samples.psi_q_inflow))
+
+    G = zeros(Float64, Nx, Ny)
+    growth_source!(G, models.growth_source, phi, resource)
+    divergence_u = divergence(U, V, metrics)
+
+    R = phase_field_rhs(models.phase_field_method, U, V, phi, divergence_u, metrics, bc_phi)
+
+    du_dx, du_dy, dv_dx, dv_dy = velocity_gradient(U, V, metrics, context.bcs.U, context.bcs.V)
+    transport_p = log_tensor_advection(psi_p, U, V, metrics, bc_p)
+    transport_q = log_tensor_advection(psi_q, U, V, metrics, bc_q)
+    Jp = zeros(Float64, Nx, Ny)
+    Jq = zeros(Float64, Nx, Ny)
+    @inbounds for k in eachindex(G)
+        spherical = 0.5 * G[k]
+        kp, kq = log_kinematic_tendency(
+            Float64(psi_p[k]), Float64(psi_q[k]),
+            du_dx[k] - spherical, du_dy[k], dv_dx[k], dv_dy[k] - spherical,
+        )
+        Jp[k] = transport_p[k] + psi_p[k] * divergence_u[k] + kp
+        Jq[k] = transport_q[k] + psi_q[k] * divergence_u[k] + kq
+    end
+
+    diffusivity = zeros(Float64, Nx, Ny)
+    diffusivity_field!(diffusivity, models.diffusivity, phi, metrics)
+    consumption = zeros(Float64, Nx, Ny)
+    consumption_coefficient!(consumption, models.resource_consumption, phi, resource, metrics)
+    A, s = assemble_resource_mass_operator(
+        ops.geometry, U, V, diffusivity, consumption;
+        inflow_top=samples.resource_inflow,
+        bottom_dirichlet=samples.resource_wall,
+        top_dirichlet=samples.resource_outlet,
+    )
+
+    nu = zeros(Float64, Nx, Ny)
+    viscosity_field!(nu, models.viscosity, phi, metrics)
+    L = build_open_channel_viscous_operator(ops, nu)
+    u = open_channel_velocity_vector(ops, U, V)
+    E = _pc_explicit_acceleration(phi, psi_p, psi_q, G, nu, U, V, t, samples.outlet_pressure, context)
+
+    return (
+        t = t,
+        samples = samples,
+        bc_phi = bc_phi,
+        G = G,
+        divergence = divergence_u,
+        R = R,
+        Jp = Jp,
+        Jq = Jq,
+        diffusivity = diffusivity,
+        consumption = consumption,
+        A = A,
+        s = s,
+        nu = nu,
+        L = L,
+        u = u,
+        Lu = L * u,
+        E = E,
+    )
+end
+
+function _pc_growth(phi, resource, context::IMEXContext)
+    G = zeros(Float64, size(phi))
+    growth_source!(G, context.models.growth_source, phi, resource)
+    return G
+end
+
+"""
+Solve `(I - b L) u + gamma H p = r`, `D u = g` with a sparse direct
+factorization and return `u`; the multiplier `p` is discarded.
+"""
+function _pc_saddle_velocity(ops::OpenChannelMACOperators, L, b::Float64, gamma::Float64, r::AbstractVector, g)
+    K = build_open_channel_saddle_matrix(ops, L, b, gamma)
+    solution = lu(K) \ vcat(r, vec(g))
+    return solution[1:length(r)]
+end
+
+"""
+Weights `(theta, 1 - theta)` of the resource corrector: `theta = 1/2` if
+`dt lambda <= 2`, otherwise `theta = 1 - 1/(dt lambda)`. The explicit weight
+`1 - theta = 1/(dt lambda)` is computed directly, without cancellation, so
+that `(1 - theta) dt lambda = 1` holds to rounding.
+"""
+function _pc_theta(dt_lambda::Float64)
+    (isfinite(dt_lambda) && dt_lambda >= 0) || throw(ArgumentError(
+        "dt lambda must be finite and non-negative; got $dt_lambda."
+    ))
+    dt_lambda <= 2.0 && return 0.5, 0.5
+    explicit = 1.0 / dt_lambda
+    return 1.0 - explicit, explicit
+end
+
+function _pc_resource_solve(A, b::Float64, rhs::AbstractVector)
+    n = length(rhs)
+    return lu(sparse(1.0I, n, n) - b * A) \ rhs
+end
+
+# ==============================================================================
+# ELASTIC STATE AND INPUT VALIDATION
+# ==============================================================================
+
+"""
+`Psi^n` of the step: the cached logarithm if `state.sigma_*` are the tensors
+last written by the scheme, otherwise a validated reconstruction (returned
+without modifying the cache).
+"""
+function _pc_current_psi(pc::PredictorCorrectorWorkspace, state::FSIState)
+    if pc.psi_valid &&
+       isequal(state.sigma_xx, pc.sigma_xx_last) &&
+       isequal(state.sigma_yy, pc.sigma_yy_last) &&
+       isequal(state.sigma_xy, pc.sigma_xy_last)
+        return pc.psi_p, pc.psi_q, false
+    end
+    p = zeros(Float64, size(state.sigma_xx))
+    q = zeros(Float64, size(state.sigma_xx))
+    @inbounds for k in eachindex(p)
+        p[k], q[k] = _unimodular_log(
+            state.sigma_xx[k], state.sigma_yy[k], state.sigma_xy[k],
+            "state.sigma at cell $(Tuple(CartesianIndices(p)[k]))",
+        )
+    end
+    return p, q, true
+end
+
+function _validate_predictor_corrector_state(state::FSIState, context::IMEXContext)
+    metrics = context.metrics
+    _validate_state(state, metrics)
+    all(isfinite, state.V) || throw(ArgumentError("state.V contains non-finite values."))
+    all(iszero, view(state.V, :, 1)) || throw(ArgumentError(
+        "$_PC_NAME: the wall velocity state.V[:, 1] must vanish."
+    ))
+    view(state.U, metrics.Nx + 1, :) == view(state.U, 1, :) || throw(ArgumentError(
+        "$_PC_NAME: the periodic face state.U[Nx + 1, :] must equal state.U[1, :]."
+    ))
+    return nothing
+end
+
+function _pc_check_compatible(divergence_u, G, context::IMEXContext)
+    linf = maximum(abs, divergence_u .- G)
+    numerics = context.numerics
+    numerics.check_stage1_constraint || return linf
+    tolerance = numerics.stage1_constraint_atol + numerics.stage1_constraint_rtol * max(maximum(abs, G), 1.0)
+    linf <= tolerance || throw(ArgumentError(
+        "The velocity at t^n does not satisfy the constraint D u = G(phi, c): " *
+        "maximum |D u - G| = $linf, tolerance = $tolerance. " *
+        "Initialize the state with make_velocity_compatible! or provide a compatible velocity."
+    ))
+    return linf
+end
+
+# ==============================================================================
+# DIAGNOSTICS
+# ==============================================================================
+
+_pc_cell_sum(values, volume) = sum(vec(values) .* volume)
+
+"""Integrated outward velocity through `Gamma_0` and `Gamma`."""
+function _pc_boundary_velocity_flux(V, metrics::MeshMetrics)
+    Ny = metrics.Ny
+    return sum(metrics.dx_c[i] * (V[i, Ny + 1] - V[i, 1]) for i in 1:metrics.Nx)
+end
+
+"""Sum of the outward resource fluxes `Phi_f(y)` through `Gamma_0` and `Gamma` at a freeze."""
+function _pc_resource_boundary_outflow(freeze, V, y, metrics::MeshMetrics)
+    Nx, Ny = metrics.Nx, metrics.Ny
+    D = freeze.diffusivity
+    samples = freeze.samples
+    total = 0.0
+    for i in 1:Nx
+        area = metrics.dx_c[i]
+        if samples.resource_wall !== nothing
+            total += area * D[i, 1] / (metrics.dy_f[1] / 2) * (y[i, 1] - samples.resource_wall[i])
+        end
+        Q = area * V[i, Ny + 1]
+        total += max(Q, 0.0) * y[i, Ny] + min(Q, 0.0) * samples.resource_inflow[i]
+        if samples.resource_outlet !== nothing
+            total += area * D[i, Ny] / (metrics.dy_f[Ny + 1] / 2) * (y[i, Ny] - samples.resource_outlet[i])
+        end
+    end
+    return total
+end
+
+# ==============================================================================
+# STEP
+# ==============================================================================
+
+function _integrate_step_predictor_corrector!(
+    state::FSIState,
+    t::Float64,
+    dt::Float64,
+    context::IMEXContext,
+    work::IMEXWorkspace,
+)
+    metrics = context.metrics
+    ops = context.scheme_operators
+    scheme = context.numerics.scheme
+    pc = work.predictor_corrector
+    Nx, Ny = metrics.Nx, metrics.Ny
+    volume = ops.cell_volume
+
+    _validate_predictor_corrector_state(state, context)
+    psi_p_n, psi_q_n, reconstructed = _pc_current_psi(pc, state)
+
+    # First Courant test, before any evaluation or solve.
+    cfl_n = transport_cfl_number(state.U, state.V, dt, metrics)
+    cfl_n <= scheme.cfl_max || throw(InadmissibleTimeStep(
+        1, cfl_n, scheme.cfl_max, "the velocity at t^n violates the Courant condition",
+    ))
+
+    phi_n = copy(state.phi)
+    c_n = copy(state.resource)
+    U_n = copy(state.U)
+    V_n = copy(state.V)
+
+    # Evaluation at (Y^n, t^n).
+    Fn = _pc_freeze(phi_n, psi_p_n, psi_q_n, c_n, U_n, V_n, t, context)
+    initial_constraint = _pc_check_compatible(Fn.divergence, Fn.G, context)
+
+    # Predictor.
+    phi_t = phi_n .+ dt .* Fn.R
+    psi_p_t = psi_p_n .+ dt .* Fn.Jp
+    psi_q_t = psi_q_n .+ dt .* Fn.Jq
+    m_n = volume .* vec(c_n)
+    m_t = _pc_resource_solve(Fn.A, dt, m_n .+ dt .* Fn.s)
+    c_t = reshape(m_t ./ volume, Nx, Ny)
+    G_t = _pc_growth(phi_t, c_t, context)
+    nu_t = zeros(Float64, Nx, Ny)
+    viscosity_field!(nu_t, context.models.viscosity, phi_t, metrics)
+    L_t = build_open_channel_viscous_operator(ops, nu_t)
+    u_t = _pc_saddle_velocity(ops, L_t, dt, dt, Fn.u .+ dt .* Fn.E, G_t)
+    U_t = zeros(Float64, Nx + 1, Ny)
+    V_t = zeros(Float64, Nx, Ny + 1)
+    open_channel_velocity_arrays!(U_t, V_t, ops, u_t)
+
+    # Second Courant test, after the predictor; nothing has been committed.
+    all(isfinite, u_t) || throw(InadmissibleTimeStep(
+        2, Inf, scheme.cfl_max, "the provisional velocity is not finite",
+    ))
+    cfl_t = transport_cfl_number(U_t, V_t, dt, metrics)
+    cfl_t <= scheme.cfl_max || throw(InadmissibleTimeStep(
+        2, cfl_t, scheme.cfl_max, "the provisional velocity violates the Courant condition",
+    ))
+
+    # Evaluation at (Y~, t^{n+1}) with the provisional velocity.
+    t1 = t + dt
+    Ft = _pc_freeze(phi_t, psi_p_t, psi_q_t, c_t, U_t, V_t, t1, context)
+
+    # Corrector: material part.
+    phi_1 = phi_n .+ (0.5 * dt) .* (Fn.R .+ Ft.R)
+    psi_p_1 = psi_p_n .+ (0.5 * dt) .* (Fn.Jp .+ Ft.Jp)
+    psi_q_1 = psi_q_n .+ (0.5 * dt) .* (Fn.Jq .+ Ft.Jq)
+    dt_lambda = dt * max(0.0, maximum(-, diag(Fn.A)))
+    theta, explicit_weight = _pc_theta(dt_lambda)
+    m_rhs = m_n .+ (dt * explicit_weight) .* (Fn.A * m_n) .+
+            dt .* (explicit_weight .* Fn.s .+ theta .* Ft.s)
+    m_1 = _pc_resource_solve(Ft.A, dt * theta, m_rhs)
+    c_1 = reshape(m_1 ./ volume, Nx, Ny)
+
+    # Corrector: mechanical part, with the provisional viscous operator.
+    G_1 = _pc_growth(phi_1, c_1, context)
+    u_1 = _pc_saddle_velocity(ops, Ft.L, 0.5 * dt, dt, Fn.u .+ (0.5 * dt) .* (Fn.E .+ Ft.E .+ Fn.Lu), G_1)
+    U_1 = zeros(Float64, Nx + 1, Ny)
+    V_1 = zeros(Float64, Nx, Ny + 1)
+    open_channel_velocity_arrays!(U_1, V_1, ops, u_1)
+
+    for (name, field) in (
+        ("phi", phi_1), ("Psi", psi_p_1), ("Psi", psi_q_1), ("resource", c_1), ("velocity", u_1),
+    )
+        all(isfinite, field) || throw(DomainError(
+            dt, "$_PC_NAME produced a non-finite $name at t = $t1; the step is not committed."
+        ))
+    end
+    sigma_xx = zeros(Float64, Nx, Ny)
+    sigma_yy = zeros(Float64, Nx, Ny)
+    sigma_xy = zeros(Float64, Nx, Ny)
+    sigma_from_psi!(sigma_xx, sigma_yy, sigma_xy, psi_p_1, psi_q_1)
+
+    # Diagnostics of the step.
+    divergence_t = divergence(U_t, V_t, metrics)
+    divergence_1 = divergence(U_1, V_1, metrics)
+    model = context.models.phase_field_method
+    flux_n = _phase_boundary_outflow(model, U_n, V_n, phi_n, metrics, Fn.bc_phi)
+    flux_t = _phase_boundary_outflow(model, U_t, V_t, phi_t, metrics, Ft.bc_phi)
+    outflow_n = _pc_boundary_velocity_flux(V_n, metrics)
+    outflow_t = _pc_boundary_velocity_flux(V_t, metrics)
+    outflow_1 = _pc_boundary_velocity_flux(V_1, metrics)
+    phase_defect = _pc_cell_sum(phi_1, volume) - _pc_cell_sum(phi_n, volume) -
+        0.5 * dt * (_pc_cell_sum(phi_n .* Fn.G, volume) - flux_n + _pc_cell_sum(phi_t .* G_t, volume) - flux_t)
+    complement_defect = _pc_cell_sum(1.0 .- phi_1, volume) - _pc_cell_sum(1.0 .- phi_n, volume) -
+        0.5 * dt * (
+            _pc_cell_sum((1.0 .- phi_n) .* Fn.G, volume) - (outflow_n - flux_n) +
+            _pc_cell_sum((1.0 .- phi_t) .* G_t, volume) - (outflow_t - flux_t)
+        )
+    mixture_defect = max(
+        abs(outflow_n - _pc_cell_sum(Fn.G, volume)),
+        abs(outflow_t - _pc_cell_sum(G_t, volume)),
+        abs(outflow_1 - _pc_cell_sum(G_1, volume)),
+    )
+    resource_defect = _pc_cell_sum(c_1, volume) - _pc_cell_sum(c_n, volume) + dt * (
+        explicit_weight * (_pc_cell_sum(Fn.consumption .* c_n, volume) + _pc_resource_boundary_outflow(Fn, V_n, c_n, metrics)) +
+        theta * (_pc_cell_sum(Ft.consumption .* c_1, volume) + _pc_resource_boundary_outflow(Ft, V_t, c_1, metrics))
+    )
+    sigma_diagnostics = structure_tensor_diagnostics(sigma_xx, sigma_yy, sigma_xy)
+    report = PredictorCorrectorStepReport(
+        cfl_n,
+        cfl_t,
+        theta,
+        dt_lambda,
+        minimum(phi_1),
+        maximum(phi_1),
+        minimum(phi_t),
+        maximum(phi_t),
+        minimum(c_1),
+        minimum(c_t),
+        initial_constraint,
+        maximum(abs, divergence_t .- G_t),
+        maximum(abs, divergence_1 .- G_1),
+        phase_defect,
+        complement_defect,
+        mixture_defect,
+        resource_defect,
+        maximum(sqrt.(psi_p_1 .^ 2 .+ psi_q_1 .^ 2)),
+        sigma_diagnostics.minimum_eigenvalue,
+        sigma_diagnostics.maximum_abs_determinant_error,
+        sigma_diagnostics.non_spd_count,
+        reconstructed,
+    )
+
+    # Atomic commit of Y^{n+1} and of the authoritative logarithm.
+    copyto!(state.U, U_1)
+    copyto!(state.V, V_1)
+    copyto!(state.phi, phi_1)
+    copyto!(state.resource, c_1)
+    copyto!(state.sigma_xx, sigma_xx)
+    copyto!(state.sigma_yy, sigma_yy)
+    copyto!(state.sigma_xy, sigma_xy)
+    copyto!(pc.psi_p, psi_p_1)
+    copyto!(pc.psi_q, psi_q_1)
+    copyto!(pc.sigma_xx_last, sigma_xx)
+    copyto!(pc.sigma_yy_last, sigma_yy)
+    copyto!(pc.sigma_xy_last, sigma_xy)
+    pc.psi_valid = true
+    reconstructed && (pc.psi_reconstructions += 1)
+    return report
+end
+
+# ==============================================================================
+# INITIALIZATION
+# ==============================================================================
+
+function _make_velocity_compatible_predictor_corrector!(state::FSIState, context::IMEXContext, work::IMEXWorkspace)
+    metrics = context.metrics
+    ops = context.scheme_operators
+    _validate_state(state, metrics)
+    all(isfinite, state.V) || throw(ArgumentError("state.V contains non-finite values."))
+    G = _pc_growth(state.phi, state.resource, context)
+    u_init = open_channel_velocity_vector(ops, state.U, state.V)
+    n = length(u_init)
+    zero_operator = spzeros(Float64, n, n)
+    u0 = _pc_saddle_velocity(ops, zero_operator, 0.0, 1.0, u_init, G)
+    open_channel_velocity_arrays!(state.U, state.V, ops, u0)
+    return (constraint_linf = maximum(abs, divergence(state.U, state.V, metrics) .- G),)
 end

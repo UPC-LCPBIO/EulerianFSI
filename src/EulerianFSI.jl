@@ -167,6 +167,8 @@ export Periodic,
        transport_cfl_number,
        reset_pressure_history!,
        OpenChannelBoundaryData,
-       open_channel_boundary_conditions
+       open_channel_boundary_conditions,
+       StructurePreservingPredictorCorrector,
+       PredictorCorrectorStepReport
 
 end # module EulerianFSI

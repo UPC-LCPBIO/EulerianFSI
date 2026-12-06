@@ -2,7 +2,7 @@ using Test
 using LinearAlgebra
 using EulerianFSI
 using EulerianFSI.LogStructureTensor
-using EulerianFSI.Operators: divergence
+using EulerianFSI.Operators: divergence, velocity_gradient
 using EulerianFSI.TransportConstitutive: resource_sink!
 using EulerianFSI.GrowthModels: growth_source!
 using EulerianFSI.OpenChannelOperators
@@ -578,7 +578,7 @@ end
     @test A_pe[K2, K] ≈ h * 2 * Dfield[1, 1] * Dfield[1, 2] / (Dfield[1, 1] + Dfield[1, 2]) / h / h^2 rtol=1e-13
 
     @test_throws ArgumentError assemble_resource_mass_operator(metrics, Z, Zv, zeros(N, N), zeros(N, N); inflow_top=zeros(N))
-    @test_throws ArgumentError assemble_resource_mass_operator(metrics, Z, Zv, Dfield, fill(-1.0, N, N); inflow_top=zeros(N))
+    @test_throws ArgumentError assemble_resource_mass_operator(metrics, Z, Zv, Dfield, fill(NaN, N, N); inflow_top=zeros(N))
     Vwall = copy(Zv); Vwall[1, 1] = 1.0
     @test_throws ArgumentError assemble_resource_mass_operator(metrics, Z, Vwall, Dfield, zeros(N, N); inflow_top=zeros(N))
 end
@@ -707,4 +707,486 @@ end
     lid = FSIBoundaryConditions(BoundaryConditionSetup(px, px, Dirichlet(0.0), Dirichlet(1.0)),
         bcs.V, bcs.correction, bcs.phi, bcs.resource, bcs.sigma)
     @test_throws ArgumentError _TI._validate_open_channel_boundary_conditions(lid, boundary)
+end
+
+# ------------------------------------------------------------------------------
+# Structure-preserving predictor-corrector
+# ------------------------------------------------------------------------------
+
+function _pc_models(N; alpha=N, growth=SaturatingResourceGrowth(0.5, 1.0),
+                    viscosity=HarmonicPhaseViscosity(0.1, 0.5),
+                    diffusivity=HarmonicPhaseDiffusivity(0.05, 0.025),
+                    consumption=SaturatingResourceConsumption(0.3, 1.0),
+                    elastic=LinearInternalTensorStress(0.5), body_force=NoBodyForce())
+    return FSIModels(growth_source=growth, viscosity=viscosity, diffusivity=diffusivity,
+                     resource_consumption=consumption, elastic_stress=elastic,
+                     phase_field_method=PirozzoliUWCDIPhaseField(alpha), body_force=body_force)
+end
+
+function _pc_setup(N; boundary=OpenChannelBoundaryData(), cfl_max=1.0, kwargs...)
+    grid, metrics = _channel_metrics(N)
+    numerics = IMEXNumerics(scheme=StructurePreservingPredictorCorrector(boundary=boundary, cfl_max=cfl_max))
+    context = build_imex_context(metrics, _pc_models(N; kwargs...); numerics=numerics)
+    return grid, metrics, context, allocate_imex_workspace(metrics)
+end
+
+# Smooth admissible state with a rotating velocity guess, whose outlet
+# velocities change sign along Gamma after projection.
+function _pc_state(grid, N; swirl=0.3, psi_amplitude=0.4)
+    xc, yc = grid.x_p, grid.y_p
+    phi = [0.5 + 0.45 * tanh((0.3 - hypot(x - 0.5, y - 0.35)) / 0.1) for x in xc, y in yc]
+    c = [1.0 + 0.3 * cos(2pi * x) * y for x in xc, y in yc]
+    p = [psi_amplitude * cos(2pi * x) * y for x in xc, y in yc]
+    q = [psi_amplitude * sin(2pi * x) * (1 - y) for x in xc, y in yc]
+    sxx, syy, sxy = zeros(N, N), zeros(N, N), zeros(N, N)
+    sigma_from_psi!(sxx, syy, sxy, p, q)
+    U = zeros(N + 1, N)
+    V = zeros(N, N + 1)
+    for j in 1:N, i in 1:N
+        U[i, j] = swirl * sin(2pi * (i - 1) / N) * cos(pi * yc[j])
+        V[i, j + 1] = swirl * sin(2pi * xc[i]) * sin(pi * j / N / 2)
+    end
+    U[N + 1, :] .= U[1, :]
+    return FSIState(U, V, phi, c, sxx, syy, sxy)
+end
+
+_pc_copy(s::FSIState) = FSIState(copy(s.U), copy(s.V), copy(s.phi), copy(s.resource),
+                                 copy(s.sigma_xx), copy(s.sigma_yy), copy(s.sigma_xy))
+_pc_fields(s::FSIState) = (s.U, s.V, s.phi, s.resource, s.sigma_xx, s.sigma_yy, s.sigma_xy)
+_pc_same(a::FSIState, b::FSIState) = all(isequal(x, y) for (x, y) in zip(_pc_fields(a), _pc_fields(b)))
+_pc_cache(work) = (copy(work.predictor_corrector.psi_p), copy(work.predictor_corrector.psi_q),
+                   work.predictor_corrector.psi_valid, work.predictor_corrector.psi_reconstructions)
+
+struct _RecordingBodyForce <: EulerianFSI.TransportConstitutive.AbstractBodyForce
+    times::Vector{Float64}
+    amplitude::Float64
+end
+
+# A shear force (not a gradient), so that it is not absorbed by the multipliers.
+function EulerianFSI.TransportConstitutive.body_force!(Fx, Fy, model::_RecordingBodyForce, t::Real, metrics::MeshMetrics)
+    push!(model.times, Float64(t))
+    for j in axes(Fx, 2)
+        Fx[:, j] .= model.amplitude * (j - 0.5) / size(Fx, 2)
+    end
+    fill!(Fy, 0.0)
+    return Fx, Fy
+end
+
+@testset "Predictor-corrector: scheme, configuration gate and input validation" begin
+    @test_throws ArgumentError StructurePreservingPredictorCorrector(cfl_max=0.0)
+    @test_throws ArgumentError StructurePreservingPredictorCorrector(cfl_max=1.5)
+    @test_throws ArgumentError StructurePreservingPredictorCorrector(cfl_max=NaN)
+    @test_throws ArgumentError StructurePreservingPredictorCorrector(cfl_max=Inf)
+    @test_throws ArgumentError StructurePreservingPredictorCorrector(max_rejections=-1)
+    scheme = StructurePreservingPredictorCorrector()
+    @test scheme.cfl_max == 1.0 && scheme.max_rejections == 30
+    @test scheme.boundary isa OpenChannelBoundaryData
+
+    N = 5
+    grid, metrics, context, work = _pc_setup(N)
+    @test context.projection_system === nothing
+    @test context.velocity_gradients === nothing
+    @test context.scheme_operators isa OpenChannelMACOperators
+    numerics = context.numerics
+    models = context.models
+    bcs = context.bcs
+    @test build_imex_context(metrics, bcs, models; numerics=numerics).scheme_operators isa OpenChannelMACOperators
+    @test_throws ArgumentError build_imex_context(metrics, models; numerics=IMEXNumerics())
+
+    # Geometry outside the verified configuration.
+    refuse(m) = @test_throws ArgumentError build_imex_context(m, models; numerics=numerics)
+    refuse(build_mesh_metrics(generate_grid(1.0, 1.0, N, N; stretch_y=:chebyshev_edges); periodic_x=true, periodic_y=false))
+    refuse(build_mesh_metrics(generate_grid(1.0, 1.0, N, N + 1); periodic_x=true, periodic_y=false))
+    refuse(build_mesh_metrics(generate_grid(2.0, 1.0, N, N); periodic_x=true, periodic_y=false))
+    refuse(build_mesh_metrics(generate_grid(2.0, 2.0, N, N); periodic_x=true, periodic_y=false))
+    refuse(build_mesh_metrics(generate_grid(1.0, 1.0, N, N); periodic_x=false, periodic_y=false))
+    refuse(build_mesh_metrics(generate_grid(1.0, 1.0, 2, 2); periodic_x=true, periodic_y=false))
+    # Other boundary conditions.
+    px = Periodic()
+    lid = FSIBoundaryConditions(BoundaryConditionSetup(px, px, Dirichlet(0.0), Dirichlet(1.0)),
+        bcs.V, bcs.correction, bcs.phi, bcs.resource, bcs.sigma)
+    @test_throws ArgumentError build_imex_context(metrics, lid, models; numerics=numerics)
+    # Closures outside the whitelist.
+    for bad in (
+        FSIModels(growth_source=models.growth_source, viscosity=models.viscosity, diffusivity=models.diffusivity,
+                  phase_field_method=JainACDIPhaseField(0.2, 0.51 / N)),
+        FSIModels(growth_source=models.growth_source, viscosity=models.viscosity, diffusivity=models.diffusivity,
+                  phase_field_method=PirozzoliUWCDIPhaseField(N; normal_reconstruction=:youngs)),
+        _pc_models(N; viscosity=NoViscosity()),
+        _pc_models(N; diffusivity=NoDiffusion()),
+        _pc_models(N; growth=ConstantIntrinsicGrowth(0.1)),
+        _pc_models(N; growth=SaturatingResourceGrowth(-0.1, 1.0)),
+        FSIModels(growth_source=models.growth_source, viscosity=models.viscosity, diffusivity=models.diffusivity,
+                  phase_field_method=models.phase_field_method, tensor_relaxation=MaxwellRelaxation(1.0)),
+        FSIModels(growth_source=models.growth_source, viscosity=models.viscosity, diffusivity=models.diffusivity,
+                  phase_field_method=models.phase_field_method, growth_tensor=DirectionalGrowthTensor(1.0, 0.0)),
+    )
+        @test_throws ArgumentError build_imex_context(metrics, bad; numerics=numerics)
+    end
+    @test_throws ArgumentError build_imex_context(metrics, models;
+        numerics=IMEXNumerics(scheme=scheme, structure_extension=GeometricStructureExtension(1.0)))
+    # alpha = 1 is admissible.
+    @test build_imex_context(metrics, _pc_models(N; alpha=1.0); numerics=numerics).scheme_operators isa OpenChannelMACOperators
+
+    # Invalid times and steps are refused before the state is accessed.
+    state = _pc_state(grid, N)
+    make_velocity_compatible!(state, context, work)
+    reference = _pc_copy(state)
+    for (t, dt) in ((0.0, 0.0), (0.0, -1e-3), (0.0, NaN), (0.0, Inf), (NaN, 1e-3), (Inf, 1e-3))
+        @test_throws ArgumentError integrate_step!(state, t, dt, context, work)
+        @test_throws ArgumentError integrate_step_admissible!(state, t, dt, context, work)
+    end
+    @test _pc_same(state, reference)
+    @test !work.predictor_corrector.psi_valid
+    # An incompatible velocity is refused with a pointer to the initialization.
+    bad = _pc_copy(state)
+    bad.V[2, 3] += 0.1
+    err = try integrate_step!(bad, 0.0, 1e-3, context, work); nothing catch e; e end
+    @test err isa ArgumentError && occursin("make_velocity_compatible!", err.msg)
+    bad = _pc_copy(state); bad.V[1, 1] = 1e-3
+    @test_throws ArgumentError integrate_step!(bad, 0.0, 1e-3, context, work)
+    bad = _pc_copy(state); bad.U[N + 1, 2] += 1e-3
+    @test_throws ArgumentError integrate_step!(bad, 0.0, 1e-3, context, work)
+end
+
+@testset "Predictor-corrector: compatible initialization" begin
+    N = 5
+    grid, metrics, context, work = _pc_setup(N)
+    ops = context.scheme_operators
+    state = _pc_state(grid, N)
+    u_init = open_channel_velocity_vector(ops, state.U, state.V)
+    correction = copy(work.correction)
+    history = copy(work.structure_preserving.potential_history)
+    result = make_velocity_compatible!(state, context, work)
+    u0 = open_channel_velocity_vector(ops, state.U, state.V)
+    G0 = zeros(N, N)
+    growth_source!(G0, context.models.growth_source, state.phi, state.resource)
+    @test result.constraint_linf <= 1e-13
+    @test maximum(abs, ops.D * u0 .- vec(G0)) <= 1e-13
+    # u_init - u^0 = H p^0 for some p^0: the M-orthogonal projection.
+    p0 = Matrix(ops.D * ops.H) \ (ops.D * (u_init .- u0))
+    @test maximum(abs, u_init .- u0 .- ops.H * p0) <= 1e-12
+    @test all(iszero, state.V[:, 1]) && state.U[N + 1, :] == state.U[1, :]
+    # Neither the correction potential nor the pressure history is touched.
+    @test isequal(work.correction, correction)
+    @test isequal(work.structure_preserving.potential_history, history)
+end
+
+@testset "Predictor-corrector: explicit acceleration follows the appendix stencils" begin
+    N = 6
+    h = 1 / N
+    grid, metrics, context, work = _pc_setup(N)
+    state = _pc_state(grid, N; swirl=0.7)
+    make_velocity_compatible!(state, context, work)
+    U, V = state.U, state.V
+    phi = state.phi
+    p = [0.4 * cos(2pi * x) * (0.3 + y) for x in grid.x_p, y in grid.y_p]
+    q = [0.5 * sin(2pi * x) * y^2 for x in grid.x_p, y in grid.y_p]
+    G = [0.3 + 0.1 * sin(2pi * x) * y for x in grid.x_p, y in grid.y_p]
+    nu = [0.1 + 0.05 * x * y for x in grid.x_p, y in grid.y_p]
+    pG = [0.2 + 0.1 * cos(2pi * x) for x in grid.x_p]
+    coefficient = 0.5
+    w(i) = mod1(i, N)
+    Um(i, j) = U[w(i), j]
+    Vm(i, j) = j == 0 ? 0.0 : V[w(i), j + 1]
+    Ub(i, j) = (Um(i, j) + Um(i + 1, j)) / 2
+    Vb(i, j) = (Vm(i, j - 1) + Vm(i, j)) / 2
+    function strain(i, j)
+        a, b = p[w(i), j], q[w(i), j]
+        r = hypot(a, b)
+        return cosh(r) - 1 + sinh(r) / r * a, cosh(r) - 1 - sinh(r) / r * a, sinh(r) / r * b
+    end
+    Txx(i, j) = phi[w(i), j] * coefficient * strain(i, j)[1] - nu[w(i), j] * G[w(i), j]
+    Tyy(i, j) = phi[w(i), j] * coefficient * strain(i, j)[2] - nu[w(i), j] * G[w(i), j]
+    Txy(i, j) = phi[w(i), j] * coefficient * strain(i, j)[3]
+    EX(f, i) = (3 * f(i, N) - f(i, N - 1)) / 2
+    That(i, j) = (Txy(i - 1, j) + Txy(i, j)) / 2
+    Tcheck(i, j) = j < N ? (Txy(i, j) + Txy(i, j + 1)) / 2 : EX(Txy, i)
+    uhat(i, j) = (j == 0 || j == N) ? 0.0 : (Um(i, j) + Um(i, j + 1)) / 2
+    vhat(i, j) = (Vm(i - 1, j) + Vm(i, j)) / 2
+    qc(i, j) = uhat(i, j) * vhat(i, j)
+    Gm(i, j) = G[w(i), j]
+    nuG(i, j) = nu[w(i), j] * G[w(i), j]
+    Eu = zeros(N, N)
+    Ev = zeros(N, N)
+    for j in 1:N, i in 1:N
+        C = (Ub(i, j)^2 - Ub(i - 1, j)^2) / h + (qc(i, j) - qc(i, j - 1)) / h
+        shear = j == 1 ? (That(i, 2) - That(i, 1)) / h :
+                j == N ? (That(i, N) - That(i, N - 1)) / h : (That(i, j + 1) - That(i, j - 1)) / (2h)
+        Eu[i, j] = -C + (Gm(i - 1, j) + Gm(i, j)) / 2 * Um(i, j) + (Txx(i, j) - Txx(i - 1, j)) / h + shear
+        if j < N
+            C = (qc(i + 1, j) - qc(i, j)) / h + (Vb(i, j + 1)^2 - Vb(i, j)^2) / h
+            Dy = (Tyy(i, j + 1) - Tyy(i, j)) / h + (Tcheck(i + 1, j) - Tcheck(i - 1, j)) / (2h)
+            Ev[i, j] = -C + (Gm(i, j) + Gm(i, j + 1)) / 2 * Vm(i, j) + Dy
+        else
+            C = (Vm(i, N)^2 - Vb(i, N)^2) / (h / 2)
+            Dy = (Tyy(i, N) - Tyy(i, N - 1)) / h + (Tcheck(i + 1, N) - Tcheck(i - 1, N)) / (2h)
+            Ev[i, j] = -C + Gm(i, N) * Vm(i, N) + Dy + (4 * EX(nuG, i) - 2 * pG[i]) / h
+        end
+    end
+    expected = vcat(vec(Eu), vec(Ev))
+    E = _TI._pc_explicit_acceleration(phi, p, q, G, nu, U, V, 0.0, pG, context)
+    @test maximum(abs, E .- expected) <= 1e-12 * maximum(abs, expected)
+
+    # Cell-centred velocity gradient of the log kinematics (appendix A.1).
+    du_dx, du_dy, dv_dx, dv_dy = velocity_gradient(U, V, metrics, context.bcs.U, context.bcs.V)
+    for j in 1:N, i in 1:N
+        @test du_dx[i, j] ≈ (Um(i + 1, j) - Um(i, j)) / h atol=1e-12
+        @test dv_dy[i, j] ≈ (Vm(i, j) - Vm(i, j - 1)) / h atol=1e-12
+        @test dv_dx[i, j] ≈ (Vb(i + 1, j) - Vb(i - 1, j)) / (2h) atol=1e-12
+        expected_dy = j == 1 ? 2 * Ub(i, 1) / h : j == N ? -2 * Ub(i, N) / h : (Ub(i, j + 1) - Ub(i, j - 1)) / (2h)
+        @test du_dy[i, j] ≈ expected_dy atol=1e-12
+    end
+end
+
+@testset "Predictor-corrector: each dimensionless coefficient enters once" begin
+    N = 5
+    grid, metrics = _channel_metrics(N)
+    boundary = OpenChannelBoundaryData()
+    numerics = IMEXNumerics(scheme=StructurePreservingPredictorCorrector(boundary=boundary))
+    phi = [0.5 + 0.4 * sin(2pi * x) * y for x in grid.x_p, y in grid.y_p]
+    c = [1.0 + 0.5 * x * y for x in grid.x_p, y in grid.y_p]
+    p = [0.3 * x * y for x in grid.x_p, y in grid.y_p]
+    q = [0.2 * (1 - x) * y for x in grid.x_p, y in grid.y_p]
+    U = zeros(N + 1, N)
+    V = zeros(N, N + 1)
+    freeze(models) = _TI._pc_freeze(phi, p, q, c, U, V, 0.0,
+        build_imex_context(metrics, models; numerics=numerics))
+    # Pe only through D = D_r/Pe: doubling Pe halves every conductance.
+    Pe = 20.0
+    Lambda_D = 0.5
+    a = freeze(_pc_models(N; consumption=NoResourceConsumption(), diffusivity=HarmonicPhaseDiffusivity(1 / Pe, Lambda_D / Pe)))
+    b = freeze(_pc_models(N; consumption=NoResourceConsumption(), diffusivity=HarmonicPhaseDiffusivity(1 / (2Pe), Lambda_D / (2Pe))))
+    @test b.A == a.A ./ 2
+    # Re only through nu = mu_r/Re: L, the spherical stress and E_Gamma scale together.
+    Re = 10.0
+    a = freeze(_pc_models(N; elastic=NoElasticStress(), viscosity=HarmonicPhaseViscosity(1 / Re, 5 / Re)))
+    b = freeze(_pc_models(N; elastic=NoElasticStress(), viscosity=HarmonicPhaseViscosity(2 / Re, 10 / Re)))
+    @test b.L == 2 .* a.L
+    @test b.E == 2 .* a.E
+    @test maximum(abs, a.E) > 0
+    # Ca only through the elastic coefficient, multiplied by phi once.
+    Ca = 4.0
+    nu = fill(0.1, N, N)
+    G = fill(0.2, N, N)
+    T1 = _TI._pc_cell_stress(phi, p, q, G, nu, LinearInternalTensorStress(1 / Ca))
+    T0 = _TI._pc_cell_stress(phi, p, q, G, nu, NoElasticStress())
+    for k in eachindex(phi)
+        r = hypot(p[k], q[k])
+        B = (cosh(r) + sinh(r) / r * p[k], cosh(r) - sinh(r) / r * p[k], sinh(r) / r * q[k])
+        @test T1[1][k] - T0[1][k] ≈ phi[k] / Ca * (B[1] - 1) rtol=1e-13
+        @test T1[2][k] - T0[2][k] ≈ phi[k] / Ca * (B[2] - 1) rtol=1e-13
+        @test T1[3][k] ≈ phi[k] / Ca * B[3] rtol=1e-13
+        @test T0[1][k] == T0[2][k] == -nu[k] * G[k]
+        @test T0[3][k] == 0
+    end
+end
+
+@testset "Predictor-corrector: rejection, retry and atomic commit" begin
+    N = 5
+    grid, metrics, context, work = _pc_setup(N)
+    state = _pc_state(grid, N; swirl=0.8)
+    make_velocity_compatible!(state, context, work)
+    integrate_step!(state, 0.0, 1e-3, context, work)        # fills the log cache
+    reference = _pc_copy(state)
+    cache = _pc_cache(work)
+    correction = copy(work.correction)
+    history = copy(work.structure_preserving.potential_history)
+
+    # First test: rejected before any evaluation.
+    cfl_rate = _TI.transport_cfl_number(state.U, state.V, 1.0, metrics)
+    err = try integrate_step!(state, 0.0, 2 / cfl_rate, context, work); nothing catch e; e end
+    @test err isa InadmissibleTimeStep && err.stage == 1
+    @test err.cfl ≈ 2.0
+    @test _pc_same(state, reference) && _pc_cache(work) == cache
+
+    # Retry by halving equals a direct step at the accepted size taken with
+    # the same log cache.
+    dt = 1.9 / cfl_rate
+    direct_work = deepcopy(work)
+    retried = _pc_copy(state)
+    report, dt_taken, rejections = integrate_step_admissible!(retried, 0.0, dt, context, work)
+    @test rejections >= 1 && dt_taken == dt / 2^rejections
+    @test report.transport_cfl <= 1 && report.provisional_transport_cfl <= 1
+    @test !report.psi_reconstructed
+    direct = _pc_copy(reference)
+    integrate_step!(direct, 0.0, dt_taken, context, direct_work)
+    @test _pc_same(direct, retried)
+    # A fresh workspace reconstructs Psi from sigma, which agrees to rounding only.
+    fresh = _pc_copy(reference)
+    @test integrate_step!(fresh, 0.0, dt_taken, context, allocate_imex_workspace(metrics)).psi_reconstructed
+    @test maximum(abs, fresh.phi .- retried.phi) <= 1e-12
+
+    # Second test: from rest, a strong body force produces a provisional
+    # velocity that violates the Courant condition.
+    times = Float64[]
+    _, _, forced, forced_work = _pc_setup(N; body_force=_RecordingBodyForce(times, 400.0))
+    rest = _pc_state(grid, N; swirl=0.0)
+    make_velocity_compatible!(rest, forced, forced_work)
+    rest_reference = _pc_copy(rest)
+    err = try integrate_step!(rest, 0.0, 0.2, forced, forced_work); nothing catch e; e end
+    @test err isa InadmissibleTimeStep && err.stage == 2 && err.cfl > 1
+    @test _pc_same(rest, rest_reference)
+    @test !forced_work.predictor_corrector.psi_valid
+    @test times == [0.0]                                     # only the evaluation at t^n
+    report, dt_taken, rejections = integrate_step_admissible!(rest, 0.0, 0.2, forced, forced_work)
+    @test rejections >= 1 && report.provisional_transport_cfl <= 1
+    @test forced_work.predictor_corrector.psi_reconstructions == 1
+
+    # The pressure history and the correction potential are never touched.
+    @test isequal(work.correction, correction)
+    @test isequal(work.structure_preserving.potential_history, history)
+    @test isequal(forced_work.correction, zeros(size(forced_work.correction)))
+    @test !any(occursin("pressure", string(f)) || occursin("multiplier", string(f))
+               for f in fieldnames(PredictorCorrectorStepReport))
+end
+
+@testset "Predictor-corrector: data are evaluated at t^n and t^{n+1} only" begin
+    N = 4
+    times = Float64[]
+    pressure_times = Float64[]
+    p_gamma(x, t) = (push!(pressure_times, t); 0.1)
+    boundary = OpenChannelBoundaryData(outlet_pressure=p_gamma)
+    grid, metrics, context, work = _pc_setup(N; boundary=boundary, body_force=_RecordingBodyForce(times, 0.5))
+    state = _pc_state(grid, N)
+    make_velocity_compatible!(state, context, work)
+    @test isempty(times) && isempty(pressure_times)
+    t, dt = 0.25, 0.01
+    integrate_step!(state, t, dt, context, work)
+    @test times == [t, t + dt]
+    @test pressure_times == vcat(fill(t, N), fill(t + dt, N))
+
+    # A uniform shift of p_Gamma is absorbed by the multipliers.
+    shifted = OpenChannelBoundaryData(outlet_pressure=(x, t) -> 0.1 + 7.0)
+    _, _, context_shift, work_shift = _pc_setup(N; boundary=shifted, body_force=_RecordingBodyForce(Float64[], 0.5))
+    _, _, context_base, work_base = _pc_setup(N; boundary=OpenChannelBoundaryData(outlet_pressure=0.1),
+                                              body_force=_RecordingBodyForce(Float64[], 0.5))
+    a = _pc_state(grid, N)
+    make_velocity_compatible!(a, context_base, work_base)
+    b = _pc_copy(a)
+    for n in 0:2
+        integrate_step!(a, n * dt, dt, context_base, work_base)
+        integrate_step!(b, n * dt, dt, context_shift, work_shift)
+    end
+    @test maximum(abs, a.U .- b.U) <= 1e-11 && maximum(abs, a.V .- b.V) <= 1e-11
+    @test maximum(abs, a.phi .- b.phi) <= 1e-12 && maximum(abs, a.resource .- b.resource) <= 1e-12
+end
+
+@testset "Predictor-corrector: bounds, constraints, balances and the log state" begin
+    N = 6
+    t_data(x, t) = 0.6 + 0.2 * sin(2pi * x) + t
+    configurations = (
+        (alpha = N, boundary = OpenChannelBoundaryData(phi_inflow=0.3, resource_inflow=1.2,
+            sigma_inflow=(xx=cosh(0.4), yy=cosh(0.4), xy=sinh(0.4)))),
+        (alpha = 1.0, boundary = OpenChannelBoundaryData(phi_inflow=(x, t) -> 0.5 + 0.5 * sin(2pi * x),
+            resource_wall=Dirichlet(0.8), resource_outlet=Dirichlet(t_data), outlet_pressure=(x, t) -> 0.2 * cos(2pi * x))),
+        (alpha = N, boundary = OpenChannelBoundaryData(resource_wall=Dirichlet(1.0), resource_inflow=0.5)),
+    )
+    for config in configurations
+        grid, metrics, context, work = _pc_setup(N; alpha=config.alpha, boundary=config.boundary)
+        state = _pc_state(grid, N; swirl=0.8)
+        make_velocity_compatible!(state, context, work)
+        @test any(<(0), state.V[:, N + 1]) && any(>(0), state.V[:, N + 1])
+        rate = _TI.transport_cfl_number(state.U, state.V, 1.0, metrics)
+        t = 0.0
+        for n in 1:6
+            report, dt_taken, _ = integrate_step_admissible!(state, t, 0.95 / rate, context, work)
+            t += dt_taken
+            @test 0.0 <= report.minimum_provisional_phi && report.maximum_provisional_phi <= 1.0
+            @test 0.0 <= report.minimum_phi && report.maximum_phi <= 1.0
+            @test report.minimum_resource >= 0 && report.minimum_provisional_resource >= 0
+            @test report.provisional_constraint_linf <= 1e-12 && report.constraint_linf <= 1e-12
+            @test abs(report.phase_balance_defect) <= 1e-14
+            @test abs(report.complement_balance_defect) <= 1e-14
+            @test report.mixture_balance_defect <= 1e-14
+            @test abs(report.resource_balance_defect) <= 1e-13
+            @test report.theta == 0.5
+            @test report.psi_reconstructed == (n == 1)
+            # Psi is authoritative: sigma is its exponential, written once per step.
+            pc = work.predictor_corrector
+            sxx, syy, sxy = zeros(N, N), zeros(N, N), zeros(N, N)
+            sigma_from_psi!(sxx, syy, sxy, pc.psi_p, pc.psi_q)
+            @test sxx == state.sigma_xx && syy == state.sigma_yy && sxy == state.sigma_xy
+            @test report.maximum_log_tensor_norm == maximum(sqrt.(pc.psi_p .^ 2 .+ pc.psi_q .^ 2))
+            @test report.non_spd_cells == 0
+            @test report.maximum_abs_sigma_determinant_error <= 64 * eps() * exp(2 * report.maximum_log_tensor_norm)
+        end
+        @test work.predictor_corrector.psi_reconstructions == 1
+    end
+end
+
+@testset "Predictor-corrector: the log tensor is reconstructed only after external changes" begin
+    N = 4
+    grid, metrics, context, work = _pc_setup(N)
+    state = _pc_state(grid, N)
+    make_velocity_compatible!(state, context, work)
+    @test integrate_step!(state, 0.0, 1e-2, context, work).psi_reconstructed
+    @test !integrate_step!(state, 1e-2, 1e-2, context, work).psi_reconstructed
+    # An external, admissible modification is reconstructed once.
+    r = 0.3
+    state.sigma_xx .= cosh(r) + sinh(r)
+    state.sigma_yy .= cosh(r) - sinh(r)
+    state.sigma_xy .= 0.0
+    report = integrate_step!(state, 2e-2, 1e-2, context, work)
+    @test report.psi_reconstructed
+    @test work.predictor_corrector.psi_reconstructions == 2
+    # Inadmissible tensors are refused, not normalized; nothing is committed.
+    cache = _pc_cache(work)
+    state.sigma_xx[2, 2] *= 1.01
+    reference = _pc_copy(state)
+    @test_throws ArgumentError integrate_step!(state, 3e-2, 1e-2, context, work)
+    @test _pc_same(state, reference) && _pc_cache(work) == cache
+    state.sigma_xx[2, 2] = -1.0
+    @test_throws ArgumentError integrate_step!(state, 3e-2, 1e-2, context, work)
+end
+
+@testset "Predictor-corrector: resource corrector weights" begin
+    QQ = Rational{BigInt}
+    for x in (0.0, 0.5, 2.0)
+        @test _TI._pc_theta(x) == (0.5, 0.5)
+    end
+    for x in (nextfloat(2.0), 2.5, 3.0, 7.3, 25.0, 1e3, 1e8, 1 / 3 + 5)
+        theta, explicit = _TI._pc_theta(x)
+        @test theta == 1 - 1 / x && explicit == 1 / x
+        @test theta > 0.5
+        # (1 - theta) dt lambda = 1 up to the rounding of one division.
+        @test abs(QQ(explicit) * QQ(x) - 1) <= QQ(eps()) / 2
+    end
+    @test_throws ArgumentError _TI._pc_theta(-1.0)
+    @test_throws ArgumentError _TI._pc_theta(NaN)
+end
+
+@testset "Predictor-corrector: stiff backflow with vacuum keeps the resource non-negative" begin
+    N = 6
+    boundary = OpenChannelBoundaryData(resource_inflow=0.0, resource_wall=Dirichlet(0.0))
+    grid, metrics, context, work = _pc_setup(N; boundary=boundary,
+        diffusivity=HarmonicPhaseDiffusivity(10.0, 5.0), consumption=SaturatingResourceConsumption(50.0, 0.1))
+    state = _pc_state(grid, N; swirl=0.8)
+    state.phi[1, 1] = 0.0
+    state.resource[2, N] = 0.0
+    state.resource[4, 1] = 0.0
+    make_velocity_compatible!(state, context, work)
+    @test any(<(0), state.V[:, N + 1]) && any(>(0), state.V[:, N + 1])
+    rate = _TI.transport_cfl_number(state.U, state.V, 1.0, metrics)
+    # The explicit resource factor I + dt (1 - theta) A^n is entrywise
+    # non-negative, with a vanishing diagonal entry in the stiffest cell.
+    pc = work.predictor_corrector
+    psi_p, psi_q, _ = _TI._pc_current_psi(pc, state)
+    Fn = _TI._pc_freeze(state.phi, psi_p, psi_q, state.resource, state.U, state.V, 0.0, context)
+    dt = 0.9 / rate
+    dt_lambda = dt * maximum(-, diag(Fn.A))
+    theta, explicit = _TI._pc_theta(dt_lambda)
+    @test dt_lambda > 2 && theta > 0.5
+    factor = Matrix(I + (dt * explicit) .* Fn.A)
+    @test minimum(diag(factor)) >= -4 * eps()
+    @test minimum(factor - Diagonal(diag(factor))) >= 0
+    t = 0.0
+    for n in 1:4
+        report, dt_taken, _ = integrate_step_admissible!(state, t, 0.9 / rate, context, work)
+        t += dt_taken
+        @test report.dt_lambda > 2 && report.theta == 1 - 1 / report.dt_lambda
+        @test report.minimum_provisional_resource >= 0 && report.minimum_resource >= 0
+        @test 0.0 <= report.minimum_phi && report.maximum_phi <= 1.0
+        @test abs(report.resource_balance_defect) <= 1e-13
+    end
 end

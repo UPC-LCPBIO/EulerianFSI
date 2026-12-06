@@ -31,8 +31,11 @@ four-stage IMEX fractional-step scheme without claiming a global formal order.
 
 `StructurePreservingSSPIMEX2` is an alternative three-stage scheme that advances
 the structural tensor in the logarithmic representation of `LogStructureTensor`.
-It is selected through `IMEXNumerics(scheme=...)`; the four-stage scheme remains
-the default.
+`StructurePreservingPredictorCorrector` is a linearly implicit predictor-corrector
+for an open channel with resource-driven growth, whose stages solve coupled
+saddle-point systems constrained by the growth rate of each stage. Both are
+selected through `IMEXNumerics(scheme=...)`; the four-stage scheme remains the
+default.
 """
 module TimeIntegrationIMEX
 
@@ -44,6 +47,7 @@ using ..MeshGeneration
 using ..BoundaryConditions
 using ..Operators
 using ..Projection
+using ..OpenChannelOperators
 using ..MomentumTransport
 using ..ResourceTransport
 using ..InterfaceTransport
@@ -76,7 +80,9 @@ export FSIState,
        transport_cfl_number,
        reset_pressure_history!,
        OpenChannelBoundaryData,
-       open_channel_boundary_conditions
+       open_channel_boundary_conditions,
+       StructurePreservingPredictorCorrector,
+       PredictorCorrectorStepReport
 
 # ==============================================================================
 # TIME TABLEAU
@@ -424,15 +430,23 @@ function IMEXNumerics(;
     )
 end
 
-"""Preassembled geometry and solver context that does not change within a step."""
-struct IMEXContext{M,B,MO,N,P,VG}
+"""
+Preassembled geometry and solver context that does not change within a step.
+`scheme_operators` holds static operators owned by the selected scheme
+(`nothing` for the four-stage and SSP IMEX schemes).
+"""
+struct IMEXContext{M,B,MO,N,P,VG,SO}
     metrics::M
     bcs::B
     models::MO
     numerics::N
     projection_system::P
     velocity_gradients::VG
+    scheme_operators::SO
 end
+
+IMEXContext(metrics, bcs, models, numerics, projection_system, velocity_gradients) =
+    IMEXContext(metrics, bcs, models, numerics, projection_system, velocity_gradients, nothing)
 
 """
     StepReport
@@ -513,6 +527,26 @@ function StructurePreservingWorkspace(Nx::Int, Ny::Int)
     )
 end
 
+"""
+State of `StructurePreservingPredictorCorrector` between accepted steps: the
+trace-free logarithm `Psi = (p, q)`, which is the authoritative elastic state,
+and the tensor components last written from it. `psi_reconstructions` counts
+the accepted steps whose `Psi` had to be reconstructed from `sigma`.
+"""
+mutable struct PredictorCorrectorWorkspace
+    psi_p::Matrix{Float64}
+    psi_q::Matrix{Float64}
+    sigma_xx_last::Matrix{Float64}
+    sigma_yy_last::Matrix{Float64}
+    sigma_xy_last::Matrix{Float64}
+    psi_valid::Bool
+    psi_reconstructions::Int
+end
+
+PredictorCorrectorWorkspace(Nx::Int, Ny::Int) = PredictorCorrectorWorkspace(
+    zeros(Nx, Ny), zeros(Nx, Ny), zeros(Nx, Ny), zeros(Nx, Ny), zeros(Nx, Ny), false, 0,
+)
+
 mutable struct IMEXWorkspace
     # Time-n base state used by every stage.
     uv_n::Vector{Float64}
@@ -570,6 +604,9 @@ mutable struct IMEXWorkspace
 
     # State of StructurePreservingSSPIMEX2.
     structure_preserving::StructurePreservingWorkspace
+
+    # State of StructurePreservingPredictorCorrector.
+    predictor_corrector::PredictorCorrectorWorkspace
 end
 
 function allocate_imex_workspace(metrics::MeshMetrics)
@@ -625,6 +662,7 @@ function allocate_imex_workspace(metrics::MeshMetrics)
         zeros(Nx, Ny),
 
         StructurePreservingWorkspace(Nx, Ny),
+        PredictorCorrectorWorkspace(Nx, Ny),
     )
 end
 
@@ -660,6 +698,9 @@ function build_imex_context(
     numerics::IMEXNumerics = IMEXNumerics(),
     use_projection_amg::Bool = true,
 )
+    if numerics.scheme isa StructurePreservingPredictorCorrector
+        return _build_predictor_corrector_context(metrics, bcs, models, numerics)
+    end
     _validate_periodicity(metrics, bcs)
     projection_system = build_projection_system(
         metrics,
@@ -1297,12 +1338,21 @@ project the supplied velocity onto
 This operation is intended for simulation initialization. The projected
 velocity is written directly into `state`. The pressure history of
 `StructurePreservingSSPIMEX2` is reset.
+
+With `StructurePreservingPredictorCorrector`, the velocity is replaced by the
+`M`-orthogonal projection `u^0` onto `D u = G(phi^0, c^0)`, the solution of
+`u^0 + H p^0 = u_init`, `D u^0 = G`. The multiplier `p^0` is discarded, the
+correction potential is not used, and a named tuple with the residual
+`constraint_linf = max |D u^0 - G|` is returned.
 """
 function make_velocity_compatible!(
     state::FSIState,
     context::IMEXContext,
     work::IMEXWorkspace,
 )
+    if context.numerics.scheme isa StructurePreservingPredictorCorrector
+        return _make_velocity_compatible_predictor_corrector!(state, context, work)
+    end
     _validate_state(state, context.metrics)
     growth_source!(work.G, context.models.growth_source, state.phi, state.resource)
 
@@ -1349,7 +1399,9 @@ end
 
 Advance `state` from `t` to `t + dt` with the four-stage IMEX fractional-step
 scheme, or with `StructurePreservingSSPIMEX2` when that scheme is selected, in
-which case a `StructurePreservingStepReport` is returned.
+which case a `StructurePreservingStepReport` is returned. With
+`StructurePreservingPredictorCorrector`, one step of that scheme is taken and a
+`PredictorCorrectorStepReport` is returned.
 
 For stages `s > 1`, the operation order is
 
@@ -1377,6 +1429,9 @@ function integrate_step!(
     dt > 0 || throw(ArgumentError("dt must be strictly positive."))
     if context.numerics.scheme isa StructurePreservingSSPIMEX2
         return _integrate_step_structure_preserving!(state, Float64(t), Float64(dt), context, work)
+    end
+    if context.numerics.scheme isa StructurePreservingPredictorCorrector
+        return _integrate_step_predictor_corrector!(state, Float64(t), Float64(dt), context, work)
     end
     context.numerics.scheme isa FourStageIMEXFractionalStep || throw(ArgumentError(
         "Unsupported IMEX scheme $(typeof(context.numerics.scheme))."
@@ -2187,7 +2242,8 @@ end
 
 Call `integrate_step!` and, on `InadmissibleTimeStep`, halve `dt` and retry, at
 most `scheme.max_rejections` times. Only accepted steps modify `state`. For
-schemes other than `StructurePreservingSSPIMEX2` no retry is attempted.
+schemes other than `StructurePreservingSSPIMEX2` and
+`StructurePreservingPredictorCorrector` no retry is attempted.
 """
 function integrate_step_admissible!(
     state::FSIState,
@@ -2197,7 +2253,8 @@ function integrate_step_admissible!(
     work::IMEXWorkspace,
 )
     scheme = context.numerics.scheme
-    max_rejections = scheme isa StructurePreservingSSPIMEX2 ? scheme.max_rejections : 0
+    max_rejections = scheme isa Union{StructurePreservingSSPIMEX2,StructurePreservingPredictorCorrector} ?
+        scheme.max_rejections : 0
     trial = Float64(dt)
     rejections = 0
     while true
