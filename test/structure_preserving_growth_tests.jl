@@ -6,6 +6,7 @@ using EulerianFSI.Operators: divergence
 using EulerianFSI.TransportConstitutive: resource_sink!
 using EulerianFSI.GrowthModels: growth_source!
 using EulerianFSI.OpenChannelOperators
+using EulerianFSI.ResourceTransport: assemble_resource_mass_operator
 
 # Statements verified here are of two kinds. Exact-arithmetic identities of the
 # method are checked with rational arithmetic or to a few rounding errors of
@@ -459,4 +460,125 @@ end
     end
     @test all(1.9 .< residuals[1:3] ./ residuals[2:4] .< 2.1)
     @test abs(Float64(variants[end]) + 8) < 0.1
+end
+
+# ------------------------------------------------------------------------------
+# Resource mass operator
+# ------------------------------------------------------------------------------
+
+const _RT = EulerianFSI.ResourceTransport
+
+function _rational_resource_fixture(n)
+    geometry, h = _uniform_rational_geometry(n)
+    U = [big(3i - 2j + 1) // 7 - big(1) // 3 for i in 1:(n + 1), j in 1:n]
+    U[n + 1, :] .= U[1, :]
+    V = [j == 1 ? big(0) // 1 : big(i * j - 4) // 5 for i in 1:n, j in 1:(n + 1)]
+    V[:, n + 1] .= [isodd(i) ? -big(2) // 3 : big(1) // 2 for i in 1:n]
+    D = [big(1) // (10 + i + 2j) for i in 1:n, j in 1:n]
+    d = [big(max(i + j - 3, 0)) // 9 for i in 1:n, j in 1:n]
+    return geometry, h, U, V, D, d
+end
+
+@testset "Resource mass operator: structure, balance and positive factors" begin
+    n = 3
+    geometry, h, U, V, D, d = _rational_resource_fixture(n)
+    c_in = [big(i) // 4 for i in 1:n]
+    c_D = [big(1) // 2 + big(i) // 7 for i in 1:n]
+    W = h^2
+    for (bottom, top) in ((nothing, nothing), (c_D, nothing), (nothing, 2 .* c_D), (c_D, 2 .* c_D))
+        A, s = assemble_resource_mass_operator(geometry, U, V, D, d;
+                                               inflow_top=c_in, bottom_dirichlet=bottom, top_dirichlet=top)
+        A = Matrix(A)
+        # Non-negative off-diagonal entries, non-positive column sums, s >= 0.
+        @test all(A[k, l] >= 0 for k in 1:(n * n), l in 1:(n * n) if k != l)
+        @test all(sum(A; dims=1) .<= 0)
+        @test all(s .>= 0)
+        # Discrete balance: the cell sum of A m + s for m = W y is the
+        # consumption plus the outward boundary fluxes of y.
+        y = [big(2 + i - j) // 3 for i in 1:n, j in 1:n]
+        boundary = big(0) // 1
+        for i in 1:n
+            Q = h * V[i, n + 1]
+            Tt = top === nothing ? 0 : h * D[i, n] / (h / 2)
+            boundary += max(Q, 0) * y[i, n] + min(Q, 0) * c_in[i] + (top === nothing ? 0 : Tt * (y[i, n] - top[i]))
+            bottom === nothing || (boundary += h * D[i, 1] / (h / 2) * (y[i, 1] - bottom[i]))
+        end
+        @test sum(A * vec(W .* y) .+ s) == -sum(W .* d .* y) - boundary
+        # Exact non-negativity of (I - b A)^{-1} for every b > 0, and of
+        # I + b A exactly when b max(-A_KK) <= 1.
+        lambda = maximum(-A[k, k] for k in 1:(n * n))
+        Id = Matrix{_QQ}(I, n * n, n * n)
+        for b in (big(1) // 10, big(1) // 1, big(100) // 1)
+            @test all(inv(Id - b .* A) .>= 0)
+        end
+        @test all(Id + A ./ lambda .>= 0)
+        @test any(Id + 2 .* A ./ lambda .< 0)
+    end
+    # Interior face: harmonic conductance and upwind advection.
+    A, _ = assemble_resource_mass_operator(geometry, U, V, D, d; inflow_top=c_in)
+    harmonic(a, b) = 2a * b / (a + b)
+    K, K2 = 1, 1 + n                       # cells (1, 1) and (1, 2), y-face V[1, 2]
+    Q = h * V[1, 2]
+    Tf = h * harmonic(D[1, 1], D[1, 2]) / h
+    @test A[K2, K] == (max(Q, 0) + Tf) / W
+    @test A[K, K2] == (Tf - min(Q, 0)) / W
+end
+
+@testset "Resource mass operator: loaded Dirichlet rows and diffusivity scaling" begin
+    # For constant D, zero velocity and c = 1 + y^2 with exact Dirichlet data,
+    # the rows next to Gamma_0 and Gamma equal (3/2) D against d_yy(D c) = 2D;
+    # interior rows are exact. This pointwise defect of the boundary rows is a
+    # property of the specified operator.
+    n = 5
+    geometry, h = _uniform_rational_geometry(n)
+    Dc = big(3) // 7
+    U = zeros(_QQ, n + 1, n)
+    V = zeros(_QQ, n, n + 1)
+    A, s = assemble_resource_mass_operator(geometry, U, V, fill(Dc, n, n), zeros(_QQ, n, n);
+                                           inflow_top=zeros(_QQ, n),
+                                           bottom_dirichlet=fill(big(1) // 1, n),
+                                           top_dirichlet=fill(big(2) // 1, n))
+    c = [1 + ((j - big(1) // 2) * h)^2 for i in 1:n, j in 1:n]
+    rows = reshape((A * vec(h^2 .* c) .+ s) ./ h^2, n, n)
+    @test all(rows[:, 1] .== 3Dc / 2) && all(rows[:, n] .== 3Dc / 2)
+    @test all(rows[:, 2:(n - 1)] .== 2Dc)
+
+    # The diffusive part is linear in the diffusivity and the advective part is
+    # independent of it, so a coefficient such as 1/Pe enters once, through D.
+    n = 3
+    geometry, h, U, V, D, d = _rational_resource_fixture(n)
+    c_in = [big(i) // 4 for i in 1:n]
+    op(Dfield) = assemble_resource_mass_operator(geometry, U, V, Dfield, d; inflow_top=c_in,
+                                                 bottom_dirichlet=fill(big(1) // 2, n),
+                                                 top_dirichlet=fill(big(1) // 3, n))
+    (A1, s1), (A2, s2), (A4, s4) = op(D), op(D ./ 2), op(D ./ 4)
+    @test A1 - A2 == 2 * (A2 - A4)
+    @test s1 - s2 == 2 * (s2 - s4)
+
+    # Floating point: harmonic face mean of HarmonicPhaseDiffusivity(1/Pe, L/Pe)
+    # equals D_r at the mean indicator divided by Pe, and doubling Pe halves
+    # every conductance.
+    N = 6
+    grid, metrics = _channel_metrics(N)
+    phi = [0.5 * (1 + tanh((0.3 - hypot(x - 0.5, y)) / 0.1)) for x in grid.x_p, y in grid.y_p]
+    Pe, Lambda = 40.0, 0.2
+    Dfield = zeros(N, N)
+    EulerianFSI.TransportConstitutive.diffusivity_field!(Dfield, HarmonicPhaseDiffusivity(1 / Pe, Lambda / Pe), phi, metrics)
+    Dr(p) = 1 / ((1 - p) + p / Lambda)
+    for j in 1:(N - 1), i in 1:N
+        @test 2 * Dfield[i, j] * Dfield[i, j + 1] / (Dfield[i, j] + Dfield[i, j + 1]) ≈
+              Dr((phi[i, j] + phi[i, j + 1]) / 2) / Pe rtol=1e-13
+    end
+    Z = zeros(N + 1, N); Zv = zeros(N, N + 1)
+    A_pe, _ = assemble_resource_mass_operator(metrics, Z, Zv, Dfield, zeros(N, N); inflow_top=zeros(N))
+    A_2pe, _ = assemble_resource_mass_operator(metrics, Z, Zv, Dfield ./ 2, zeros(N, N); inflow_top=zeros(N))
+    @test A_2pe ≈ A_pe ./ 2 rtol=1e-14
+    h = 1 / N
+    K, K2 = 1, 1 + N
+    @test A_pe[K2, K] ≈ h * 2 * Dfield[1, 1] * Dfield[1, 2] / (Dfield[1, 1] + Dfield[1, 2]) / h / h^2 rtol=1e-13
+
+    @test_throws ArgumentError assemble_resource_mass_operator(metrics, Z, Zv, zeros(N, N), zeros(N, N); inflow_top=zeros(N))
+    @test_throws ArgumentError assemble_resource_mass_operator(metrics, Z, Zv, Dfield, fill(-1.0, N, N); inflow_top=zeros(N))
+    Vwall = copy(Zv); Vwall[1, 1] = 1.0
+    @test_throws ArgumentError assemble_resource_mass_operator(metrics, Z, Vwall, Dfield, zeros(N, N); inflow_top=zeros(N))
 end

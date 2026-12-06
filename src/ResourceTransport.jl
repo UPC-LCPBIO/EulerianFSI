@@ -34,14 +34,22 @@ boundary data are not interchangeable. For first-order upwinding:
 
 This prevents the centered ghost construction commonly used for diffusion from
 being incorrectly reused as an upwind inflow state.
+
+For linearly implicit schemes, [`assemble_resource_mass_operator`](@ref)
+assembles the complete frozen resource operator of an open channel
+(advection, diffusion with harmonic face conductances, and linear
+consumption) acting on the resource mass.
 """
 module ResourceTransport
 
+using SparseArrays
 using ..BoundaryConditions
 using ..MeshGeneration
+using ..OpenChannelOperators: OpenChannelGeometry
 
 export resource_advection,
-       resource_explicit_rhs
+       resource_explicit_rhs,
+       assemble_resource_mass_operator
 
 # ==============================================================================
 # VALIDATION AND FIELD NORMALIZATION
@@ -339,6 +347,154 @@ function resource_explicit_rhs(
     advective_rhs = resource_advection(U, V, c, metrics, bc_c)
     sink_field = _sink_field(sink, metrics)
     return advective_rhs .- sink_field
+end
+
+# ==============================================================================
+# CONSERVATIVE MASS OPERATOR OF AN OPEN CHANNEL
+# ==============================================================================
+
+_harmonic_mean(a, b) = 2 * a * b / (a + b)
+
+function _check_boundary_data(data, n::Int, name::AbstractString)
+    data === nothing && return nothing
+    length(data) == n || throw(DimensionMismatch("$name must have $n values."))
+    all(isfinite, data) || throw(ArgumentError("$name must be finite."))
+    return nothing
+end
+
+raw"""
+    assemble_resource_mass_operator(geometry_or_metrics, U, V, diffusivity, consumption;
+                                    inflow_top, bottom_dirichlet=nothing,
+                                    top_dirichlet=nothing) -> (A, s)
+
+Frozen resource operator of an x-periodic channel with a wall `Gamma_0` at the
+bottom (`V[:, 1] = 0`) and an open boundary `Gamma` at the top, in mass form
+
+\frac{\mathrm{d}m}{\mathrm{d}t} = A m + s,\qquad m_K = |K|\,c_K .
+
+For an interior face `f` oriented from `K` to `K'`, with `Q = |f| u_{Kf}`,
+`Q^+ = max(Q, 0)` and `Q^- = min(Q, 0)`, the integrated flux is
+
+\Phi_f(y) = Q^+ y_K + Q^- y_{K'} + T_f (y_K - y_{K'}),\qquad
+T_f = |f|\,\frac{2 D_K D_{K'}}{D_K + D_{K'}}\,\frac{1}{\delta_f},
+
+where `delta_f` is the distance between the cell centres. On a boundary face
+of `K` the outward flux is
+
+\Phi_f(y) = Q^+ y_K + Q^- c_{\mathrm{in}} + T_f (y_K - c_D),
+
+with `Q = 0` on `Gamma_0`, `c_in = inflow_top` on `Gamma`, and `T_f = 0` for
+zero diffusive flux (`nothing`) or `T_f = |f| D_K/delta` with `delta` the
+distance from the centre to the boundary for Dirichlet data
+(`bottom_dirichlet`, `top_dirichlet`, one value per column). The consumption
+`consumption[K] * y_K` is linear in `y` with a frozen coefficient (see
+`TransportConstitutive.consumption_coefficient!`).
+
+`diffusivity` is the evaluated coefficient of the equation being solved, so a
+scaling such as `1/Pe` enters only through it. `A` has non-negative
+off-diagonal entries and non-positive column sums, and `s >= 0` for
+non-negative data; every interior face contributes opposite entries to the
+same column.
+"""
+function assemble_resource_mass_operator(
+    metrics::MeshMetrics,
+    U,
+    V,
+    diffusivity,
+    consumption;
+    kwargs...,
+)
+    return assemble_resource_mass_operator(OpenChannelGeometry(metrics), U, V, diffusivity, consumption; kwargs...)
+end
+
+function assemble_resource_mass_operator(
+    geometry::OpenChannelGeometry,
+    U,
+    V,
+    diffusivity,
+    consumption;
+    inflow_top::AbstractVector,
+    bottom_dirichlet::Union{Nothing,AbstractVector}=nothing,
+    top_dirichlet::Union{Nothing,AbstractVector}=nothing,
+)
+    Nx, Ny = geometry.Nx, geometry.Ny
+    size(U) == (Nx + 1, Ny) || throw(DimensionMismatch("U must have size $((Nx + 1, Ny))."))
+    size(V) == (Nx, Ny + 1) || throw(DimensionMismatch("V must have size $((Nx, Ny + 1))."))
+    size(diffusivity) == (Nx, Ny) || throw(DimensionMismatch("diffusivity must have size $((Nx, Ny))."))
+    size(consumption) == (Nx, Ny) || throw(DimensionMismatch("consumption must have size $((Nx, Ny))."))
+    all(isfinite, U) && all(isfinite, V) || throw(ArgumentError("Face velocities must be finite."))
+    all(x -> isfinite(x) && x > 0, diffusivity) || throw(ArgumentError(
+        "The resource operator requires finite, strictly positive diffusivities."
+    ))
+    all(x -> isfinite(x) && x >= 0, consumption) || throw(ArgumentError(
+        "The consumption coefficient must be finite and non-negative."
+    ))
+    all(iszero, view(V, :, 1)) || throw(ArgumentError(
+        "The wall velocity V[:, 1] must vanish on Gamma_0."
+    ))
+    _check_boundary_data(inflow_top, Nx, "inflow_top")
+    _check_boundary_data(bottom_dirichlet, Nx, "bottom_dirichlet")
+    _check_boundary_data(top_dirichlet, Nx, "top_dirichlet")
+
+    T = promote_type(eltype(U), eltype(V), eltype(diffusivity), eltype(consumption), eltype(geometry.dx_c))
+    T = promote_type(T, eltype(inflow_top))
+    bottom_dirichlet === nothing || (T = promote_type(T, eltype(bottom_dirichlet)))
+    top_dirichlet === nothing || (T = promote_type(T, eltype(top_dirichlet)))
+
+    nc = Nx * Ny
+    cell(i, j) = i + (j - 1) * Nx
+    volume(i, j) = geometry.dx_c[i] * geometry.dy_c[j]
+    rows, cols, vals = Int[], Int[], T[]
+    s = zeros(T, nc)
+    entry!(r, c, v) = (push!(rows, r); push!(cols, c); push!(vals, v))
+
+    # Interior face oriented from K to K2, flux area `area`, centre distance
+    # `delta`, normal velocity `velocity` (positive from K to K2).
+    function interior_face!(iK, jK, iK2, jK2, velocity, area, delta)
+        K, K2 = cell(iK, jK), cell(iK2, jK2)
+        Q = area * velocity
+        Qp, Qm = max(Q, zero(Q)), min(Q, zero(Q))
+        Tf = area * _harmonic_mean(diffusivity[iK, jK], diffusivity[iK2, jK2]) / delta
+        WK, WK2 = volume(iK, jK), volume(iK2, jK2)
+        entry!(K, K, -(Qp + Tf) / WK)
+        entry!(K2, K, (Qp + Tf) / WK)
+        entry!(K, K2, (Tf - Qm) / WK2)
+        entry!(K2, K2, -(Tf - Qm) / WK2)
+        return nothing
+    end
+
+    for j in 1:Ny, i in 1:Nx
+        # x-face on the left of (i, j), from (i - 1, j) to (i, j), including
+        # the periodic seam.
+        interior_face!(mod1(i - 1, Nx), j, i, j, U[i, j], geometry.dy_c[j], geometry.dx_f[i])
+        # y-face on the bottom of (i, j) for j > 1.
+        j > 1 && interior_face!(i, j - 1, i, j, V[i, j], geometry.dx_c[i], geometry.dy_f[j])
+    end
+
+    for i in 1:Nx
+        area = geometry.dx_c[i]
+        # Gamma_0: Q = 0.
+        K = cell(i, 1)
+        if bottom_dirichlet !== nothing
+            Tf = area * diffusivity[i, 1] / (geometry.dy_f[1] / 2)
+            entry!(K, K, -Tf / volume(i, 1))
+            s[K] += Tf * bottom_dirichlet[i]
+        end
+        # Gamma: outward normal velocity V[i, Ny + 1].
+        K = cell(i, Ny)
+        Q = area * V[i, Ny + 1]
+        Qp, Qm = max(Q, zero(Q)), min(Q, zero(Q))
+        Tf = top_dirichlet === nothing ? zero(T) : area * diffusivity[i, Ny] / (geometry.dy_f[Ny + 1] / 2)
+        entry!(K, K, -(Qp + Tf) / volume(i, Ny))
+        s[K] += -Qm * inflow_top[i]
+        top_dirichlet === nothing || (s[K] += Tf * top_dirichlet[i])
+    end
+
+    for j in 1:Ny, i in 1:Nx
+        entry!(cell(i, j), cell(i, j), -consumption[i, j])
+    end
+
+    return sparse(rows, cols, vals, nc, nc), s
 end
 
 end # module ResourceTransport
