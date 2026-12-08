@@ -1,5 +1,7 @@
-# Structure-preserving predictor-corrector scheme of an open channel with
-# resource-driven growth. Included in the TimeIntegrationIMEX module.
+# Structure-preserving predictor-corrector scheme with resource-driven growth:
+# the open channel, and the shared step of the domains assembled from
+# classified boundary faces (ClassifiedDomainPredictorCorrector.jl and the
+# files of its configurations). Included in the TimeIntegrationIMEX module.
 
 # ==============================================================================
 # SCHEME-OWNED BOUNDARY DATA
@@ -8,8 +10,10 @@
 """
 Supertype of the boundary data owned by `StructurePreservingPredictorCorrector`:
 [`OpenChannelBoundaryData`](@ref), an x-periodic channel with a wall and an
-open boundary, and [`ClosedDomainBoundaryData`](@ref), a domain closed by
-walls. The type of the data selects the configuration.
+open boundary, and the domains assembled from classified boundary faces
+([`ClassifiedDomainBoundaryData`](@ref)): [`ClosedDomainBoundaryData`](@ref),
+a domain closed by walls, and [`PartiallyOpenBoundaryData`](@ref), walls with
+openings. The type of the data selects the configuration.
 """
 abstract type PredictorCorrectorBoundaryData end
 
@@ -370,9 +374,11 @@ raw"""
 
 Linearly implicit predictor-corrector for an x-periodic channel
 `[0, Lx] x [0, Ly]` with a no-slip wall `Gamma_0` at `y = 0` and an open
-boundary `Gamma` at `y = Ly`, with resource-driven isotropic growth, and for
+boundary `Gamma` at `y = Ly`, with resource-driven isotropic growth; for
 closed domains without growth (`boundary = ClosedDomainBoundaryData(...)`;
-see "Closed domains" below). The
+see "Closed domains" below); and for partially open domains with growth
+(`boundary = PartiallyOpenBoundaryData(...)`; see "Partially open domains"
+below). The
 discrete state is `Y = (phi, Psi, c, u)`: the indicator `phi`, the
 trace-free logarithm `Psi = log B = [p q; q -p]` of the elastic tensor, the
 resource `c` (advanced in mass form `m = W c`) and the MAC velocity `u`,
@@ -449,6 +455,15 @@ each accepted step and are an output. `Psi` is reconstructed from
 the tensors last written by the scheme, and only for symmetric positive
 definite tensors that are unimodular to rounding.
 
+Passive elastic memory. Where `phi = 0` the logarithm `Psi` is still
+transported and stretched by the velocity of the fluid. It carries no stress
+there (the elastic stress is proportional to `phi`), but it accumulates the
+deformation history of the fluid without bound, and where a diffuse tail of
+the indicator (`0 < phi << 1`) overlaps a region of large `|Psi|` the stress
+can become large. This is a property of the model and its discretization,
+observed in long runs of lid-driven cavities; the scheme adds no extension,
+relaxation or other modification of `Psi` in the fluid.
+
 Closures and dimensionless groups. Each group enters exactly once, through
 its closure:
 
@@ -501,6 +516,44 @@ The steps and the properties are those above, with three changes:
   a smooth lid. A lid set impulsively into motion does not satisfy these
   assumptions, and no order is claimed for it.
 
+Partially open domains. With `boundary::PartiallyOpenBoundaryData` the domain
+is a cavity or an x-periodic channel as above whose bottom and top sides may
+contain openings (`BoundaryOpening`): runs of whole faces on which the
+tangential velocity vanishes, the normal velocity is free and a pressure
+datum and inflow data are prescribed. The boundary conditions must be
+`partially_open_boundary_conditions(boundary, metrics)`. The unknowns are the
+interior normal velocities and those of the opening faces. `E` carries the
+affine viscous load of the wall velocities and, on each opening face, the
+half-cell row of the normal momentum flux and `G u`
+(`ClassifiedBoundaryOperators.classified_open_face_acceleration`), the stress
+divergence and the body force at the face, and the traction load
+`s_f (2 EX(nu G) - p_f)/d_f` of the opening (`classified_traction_load`), as
+on `Gamma` of the channel with the outward normal of the side. The inflow
+data enter only through the donors of the transport and of the resource
+operator. The walls of a side with an opening keep zero normal velocity and
+carry no flux. The steps and the properties are those above, with these
+changes:
+
+- Growth. With at least one opening, `D` has full row rank and `D H` is
+  invertible, so every growth field is admissible: the constraints read
+  `D u = G`, and by the discrete divergence theorem the net outflow through
+  the openings equals `<1, G>_W` at every stage (the mixture balance of the
+  report). Inflow through part of an opening is admitted.
+- Pressure. No gauge is needed: the stage systems, the compatible
+  initialization and the diagnostic pressure are uniquely solvable without a
+  multiplier. Shifting the pressure datum by a constant shifts the pressure by
+  that constant and leaves the velocity unchanged.
+- Wall data. The tangential velocity of a side must vanish at every vertex
+  of its openings, junctions with walls included; nonvanishing data are
+  refused at the evaluation that samples them. With this, the convection does
+  not depend on the tangential wall data.
+- Time accuracy. As for closed domains, with the opening data twice
+  continuously differentiable in time. A change of sign of the normal
+  velocity of an opening face changes the donors on that face; the tendencies
+  remain Lipschitz across it, and the argument admits finitely many such
+  events on the trajectory. It is checked numerically against a semi-discrete
+  reference with growth, a smooth lid and an aperture.
+
 Verified configuration. With `OpenChannelBoundaryData` the scheme is
 accepted only on an x-periodic rectangle `[0, Lx] x [0, Ly]`, with `Gamma_0`
 at `y = 0` and `Gamma` at `y = Ly`, on a uniform grid of square cells,
@@ -516,7 +569,8 @@ Anisotropic or non-uniform grids and other boundary configurations are
 representable by the operators but are not verified and are refused.
 
 Established properties. They hold for the verified configurations (with the
-changes listed under "Closed domains") in exact arithmetic with exact linear
+changes listed under "Closed domains" and "Partially open domains") in exact
+arithmetic with exact linear
 solves, each under its own conditions:
 
 - Elastic admissibility, unconditionally: for finite `Psi^n` and finite
@@ -580,7 +634,8 @@ end
 
 Diagnostics of one accepted step of `StructurePreservingPredictorCorrector`.
 With `<y> = sum_K |K| y_K`, `Bnd(.)` the integrated outward flux through
-`Gamma_0` and `Gamma` (through the walls of a closed domain), and `j = 0, 1`
+`Gamma_0` and `Gamma` (through the walls of a closed domain, through the walls
+and openings of a partially open domain), and `j = 0, 1`
 the evaluations at `(Y^n, t^n)` and `(Y~, t^{n+1})`:
 
 - `transport_cfl`, `provisional_transport_cfl`: `C_h(u^n, dt)` and `C_h(u~, dt)`;
@@ -635,6 +690,13 @@ For a closed domain there is no advective transfer through the walls and no
 open boundary: `resource_advective_outflow` and `resource_diffusive_outlet`
 are zero, and `resource_diffusive_wall` collects the diffusive transfers
 through all walls with Dirichlet data.
+
+For a partially open domain `resource_advective_outflow` is the advective
+transfer through the openings (the walls carry none), and the diffusive
+transfers of the sides with Dirichlet data are split by face class:
+`resource_diffusive_wall` through their wall faces and
+`resource_diffusive_outlet` through the faces of their openings. There is no
+gauge multiplier.
 
 With `<y> = sum_K |K| y_K`, the balances read
 `<phi^{n+1}> - <phi^n> = dt/2 sum_j (phase_production_j - phase_outflow_j)`,
@@ -752,8 +814,9 @@ _predictor_corrector_boundary_conditions(boundary::OpenChannelBoundaryData, metr
 
 Context of a scheme that owns its boundary data, such as
 `StructurePreservingPredictorCorrector`: the boundary conditions are derived
-from the scheme with `open_channel_boundary_conditions` or, for a closed
-domain, `closed_domain_boundary_conditions`.
+from the scheme with `open_channel_boundary_conditions`, for a closed domain
+`closed_domain_boundary_conditions`, or for a partially open domain
+`partially_open_boundary_conditions`.
 """
 function build_imex_context(metrics::MeshMetrics, models::FSIModels; numerics::IMEXNumerics)
     numerics.scheme isa StructurePreservingPredictorCorrector || throw(ArgumentError(
@@ -1422,7 +1485,10 @@ constants as its kernel, and `p` is the solution in the gauge
 arithmetic; its weighted sum is checked against a rounding bound before the
 solve, and an incompatible right-hand side raises an `ArgumentError` instead
 of being absorbed by the gauge multiplier (see
-`ClassifiedBoundaryOperators.solve_classified_pressure`).
+`ClassifiedBoundaryOperators.solve_classified_pressure`). On a partially open
+domain (`PartiallyOpenBoundaryData`) `D H` is invertible and `p` is unique;
+the pressure data of the openings enter through their traction load, so a
+uniform shift of the data shifts `p` by the same constant.
 
 The log tensor is read from the workspace if `state.sigma_*` are the tensors
 last written by the scheme, and is otherwise reconstructed (with the
@@ -1466,8 +1532,9 @@ with `m = W c`. The returned named tuple contains `G`, `R`, `Jp`, `Jq`, the
 sparse resource operator `A` and load `s` (in mass form), the explicit
 acceleration `E`, the homogeneous viscous operator `L` and the velocity vector
 `u` (in the layout of `OpenChannelOperators`, or of `ClassifiedBoundaryOperators`
-for a closed domain, whose `E` includes the affine viscous load of the wall
-velocities), the cell viscosities `nu`, and the static operators `D`, `H`,
+for a closed or partially open domain, whose `E` includes the affine viscous
+load of the wall velocities and, with openings, the rows and traction loads of
+their faces), the cell viscosities `nu`, and the static operators `D`, `H`,
 `cell_volume` and `velocity_mass`. Boundary data are sampled at `t`.
 
 This is the evaluation used by each stage of the scheme, exposed so that

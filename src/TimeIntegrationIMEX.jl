@@ -33,8 +33,9 @@ four-stage IMEX fractional-step scheme without claiming a global formal order.
 the structural tensor in the logarithmic representation of `LogStructureTensor`.
 `StructurePreservingPredictorCorrector` is a linearly implicit predictor-corrector
 for an open channel with resource-driven growth, whose stages solve coupled
-saddle-point systems constrained by the growth rate of each stage, and for
-closed domains without growth, whose pressure carries a mean-zero gauge. Both are
+saddle-point systems constrained by the growth rate of each stage, for
+closed domains without growth, whose pressure carries a mean-zero gauge, and
+for partially open domains (walls with openings) with growth. Both are
 selected through `IMEXNumerics(scheme=...)`; the four-stage scheme remains the
 default.
 """
@@ -84,8 +85,12 @@ export FSIState,
        PredictorCorrectorBoundaryData,
        OpenChannelBoundaryData,
        open_channel_boundary_conditions,
+       ClassifiedDomainBoundaryData,
        ClosedDomainBoundaryData,
        closed_domain_boundary_conditions,
+       BoundaryOpening,
+       PartiallyOpenBoundaryData,
+       partially_open_boundary_conditions,
        StructurePreservingPredictorCorrector,
        PredictorCorrectorStepReport,
        diagnostic_pressure,
@@ -1357,8 +1362,9 @@ velocity is written directly into `state`. The pressure history of
 
 With `StructurePreservingPredictorCorrector`, the velocity is replaced by the
 `M`-orthogonal projection `u^0` onto `D u = G(phi^0, c^0)`, the solution of
-`u^0 + H p^0 = u_init`, `D u^0 = G` (with `<1, p^0>_W = 0` on a closed domain,
-whose normal wall velocities are set to zero). The multiplier `p^0` is discarded, the
+`u^0 + H p^0 = u_init`, `D u^0 = G` (with `<1, p^0>_W = 0` on a closed domain;
+on a closed or partially open domain the normal wall velocities are set to
+zero). The multiplier `p^0` is discarded, the
 correction potential is not used, and a named tuple with the residual
 `constraint_linf = max |D u^0 - G|` is returned. An indicator or resource not
 committed by the scheme must satisfy `0 <= phi <= 1` and `c >= 0` exactly;
@@ -2292,6 +2298,8 @@ function integrate_step_admissible!(
 end
 
 include("StructurePreservingPredictorCorrector.jl")
+include("ClassifiedDomainPredictorCorrector.jl")
 include("ClosedDomainPredictorCorrector.jl")
+include("PartiallyOpenPredictorCorrector.jl")
 
 end # module TimeIntegrationIMEX
