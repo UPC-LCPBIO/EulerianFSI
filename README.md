@@ -53,6 +53,9 @@ julia --project=. -e 'using Pkg; Pkg.instantiate()'
 - `src/`: solver modules (grid, operators, projection, transport,
   constitutive closures, time integration).
 - `scripts/benchmarks/`: simulation drivers and a convergence post-processor.
+- `scripts/benchmarks/growth/`: benchmarks of
+  `StructurePreservingPredictorCorrector`, with their own environment,
+  references and tests (see [Growth benchmarks](#growth-benchmarks)).
 - `data/benchmarks/`: a digitized reference trajectory for the lid-driven
   cavity [3].
 - `test/`: unit, property and temporal-convergence tests.
@@ -90,8 +93,8 @@ julia --project=. scripts/benchmarks/run_biofilm_growth.jl --N=64 --T=4
 - `scripts/benchmarks/analyze_convergence.jl --study-dir=<path>` summarizes a
   completed cavity mesh-refinement study.
 
-No driver is provided for `StructurePreservingPredictorCorrector`. It is
-available through the API only (see below).
+The drivers of `StructurePreservingPredictorCorrector` are described in
+[Growth benchmarks](#growth-benchmarks).
 
 ## Default four-stage IMEX scheme
 
@@ -250,6 +253,7 @@ boundary = OpenChannelBoundaryData(
     resource_inflow=1.0,                    # c entering through Γ
     resource_wall=Neumann(0.0),             # y = 0: zero diffusive flux or Dirichlet(c_D)
     resource_outlet=Dirichlet(1.0),         # y = 1: the same choice, independent of c_in
+    resource_source=0.0,                    # optional volume source S_c ≥ 0 (default 0)
 )
 models = FSIModels(
     growth_source=SaturatingResourceGrowth(Da_g, K_G),
@@ -269,9 +273,21 @@ p = diagnostic_pressure(state, t + dt_taken, context, work)
 
 ### Usage
 
-- **Data forms.** Each datum is a number, a vector with one value per cell
-  column, or a function `(x, t)`. Inadmissible data are refused, and inflow
-  tensors are never normalized.
+- **Data forms.** Each boundary datum is a number, a vector with one value per
+  cell column, or a function `(x, t)`. The volume source `resource_source` is
+  a number, a matrix of cell values, a function `(x, y, t)` sampled at the
+  cell centres, or a function `t -> matrix`; it must be non-negative.
+  Inadmissible data are refused, and inflow tensors are never normalized.
+- **Volume source.** `S_c ≥ 0` adds `W S_c` to the affine resource load at the
+  stage times of that load. A non-negative load keeps the positivity
+  argument, and the source appears in the resource balance and in the ledger.
+  The default zero source leaves results bitwise unchanged.
+- **Read-only interface.** The step report carries a `ledger` with the
+  components of every balance. `predictor_corrector_tendencies` exposes the
+  semi-discrete right-hand sides, for reference integrators.
+  `predictor_corrector_cache` and `restore_predictor_corrector_cache!`
+  transfer the workspace state (the authoritative `Ψ` and the committed
+  fields) for exact restarts.
 - **Boundary conditions.** The two-argument `build_imex_context` derives them
   from the scheme. With the three-argument form, the boundary conditions must
   equal `open_channel_boundary_conditions(boundary)`. Any other setup is
@@ -389,6 +405,9 @@ The tests check the following in Float64:
   and of the tangential viscous operator have pointwise defects of order one.
 - **Accuracy on steps with `θ > 1/2`.** These steps are first order in the
   resource.
+- **Order with a volume source.** The fixed-grid argument for time-dependent
+  data is applied to a smooth source, but no separate proof is written. It
+  is checked numerically (see [Growth benchmarks](#growth-benchmarks)).
 - **Accumulation of rounding.** It is not proved that rounding departures from
   the bounds stay below the allowance over arbitrarily many steps. No such
   departures above the allowance were observed in the tests.
@@ -405,6 +424,77 @@ The tests check the following in Float64:
   - discrete energy estimates;
   - a sharp-interface limit;
   - relaxation of the elastic memory carried by the fluid.
+
+## Growth benchmarks
+
+`scripts/benchmarks/growth/` contains drivers, independent references and
+diagnostics for `StructurePreservingPredictorCorrector` on its verified
+configuration. It has its own environment, which adds ForwardDiff (for the
+manufactured solutions), SHA and TOML. The solver's `Project.toml` and
+`Manifest.toml` are not changed. From the repository root:
+
+```bash
+julia --project=scripts/benchmarks/growth -e 'using Pkg; Pkg.instantiate()'
+julia --project=scripts/benchmarks/growth scripts/benchmarks/growth/test/runtests.jl
+julia --project=scripts/benchmarks/growth scripts/benchmarks/growth/run_homogeneous_expansion.jl --variant=time
+julia --project=scripts/benchmarks/growth scripts/benchmarks/growth/run_twisted_expansion.jl --phase=graded --study=smoke
+julia --project=scripts/benchmarks/growth scripts/benchmarks/growth/run_kolmogorov_strip.jl --mode=smoke
+```
+
+Every parameter can be overridden as `--name=value` (lists as `--grids=16,32`).
+Each run writes a manifest with the parameters, their hash, the git revision
+and the checksums of both environments, and tables of errors or time series,
+under `outputs/`. Observed ratios are computed from the measured errors, and
+no rate is assumed. The default runs are small; spatial refinement studies
+and long windows are run only on request.
+
+| Driver | Case | Studies |
+|:-------|:-----|:--------|
+| `run_homogeneous_expansion.jl` | Material filling the channel, expanding by nutrient-driven growth, with an exact solution from a scalar ODE system | `smoke`, `space`, `time` (against a semi-discrete reference), `stiff` (`θ > 1/2`), `diffusion` (reduced nutrient control) |
+| `run_twisted_expansion.jl` | Manufactured solution: an expansion composed with a smooth, area-preserving twist, with a uniform (`--phase=uniform`) or graded (`--phase=graded`) indicator; the graded case uses the volume source | `smoke`, `time`, `stiff` |
+| `run_kolmogorov_strip.jl` | Kolmogorov-type forcing on the open strip: a pure-fluid precursor, a checkpoint, then a continuation with no solid, an elastic disk or a growing disk | `smoke`, `precursor`, `continue`, `laminar` |
+
+Shared infrastructure (`src/`): typed parameters with command-line
+overrides, Gauss–Legendre cell and face means, initial profiles,
+diagnostics, a step controller, and checkpoints. The controller reaches
+output times exactly and retries rejected steps with halved steps. It also
+accumulates the balance ledgers. A checkpoint stores the state, the
+workspace cache, the controller and the ledgers exactly, so a restarted run
+continues bitwise, including after rejected steps. The semi-discrete
+reference integrates the scheme's own semi-discrete equations with RK4 on
+the constrained subspace, for fixed-grid temporal studies.
+
+Measured with the default parameters (fixed grid, `θ = 1/2`, against a
+semi-discrete reference converged far below the errors):
+
+- **Homogeneous expansion (`N = 16`, 64–512 steps).** The state and
+  diagnostic-pressure error ratios are 3.998, 3.999 and 4.000. In space
+  (`N = 16, 32, 64`) the state is exact up to the temporal error, and the
+  pressure ratios are 4.000. The stiff variant (`θ ≈ 1`) has ratios of about 2.
+- **Twisted expansion (`N = 16`, 64–2048 steps).** The ratios approach 4
+  from below: 2.82, 3.14, 3.46, 3.70 and 3.86 with a uniform indicator, and
+  2.76, 3.09, 3.42, 3.67 and 3.83 with a graded indicator and the volume
+  source.
+- **Kolmogorov laminar flow (`N = 16, 32, 64`).** The deviation from the
+  continuous laminar profile at `t = 1` has ratios of 3.70 and 3.92.
+
+Limitations:
+
+- **Passive elastic memory.** During a pure-fluid precursor, the log tensor
+  is still transported where `ϕ = 0`, without effect on the flow, and its
+  norm grows. At `N = 32`, `Re = 500`, `r_max` reached 12.9 by `t = 10`.
+  Beyond `r ≈ 18` the stored components are no longer positive definite, and
+  the precursor stops. A hydrodynamics-only precursor is not provided.
+  Insertion resets `B = I`.
+- **No regime claims.** The Kolmogorov drivers make no claim about the flow
+  regime (unsteady, periodic or chaotic).
+- **Manufactured force.** The force is sampled pointwise at the velocity
+  points, as for every body force of the scheme.
+- **Grid and boundaries.** Rectangular channels, closed or partially open
+  cavities, moving walls and inlets on other sides are outside the verified
+  configuration. Benchmarks that need them (a growing disk in a lid-driven
+  cavity, a channel obstructed by growth) are not provided. They require
+  boundary extensions whose analysis has not been carried out.
 
 ## Tests
 
