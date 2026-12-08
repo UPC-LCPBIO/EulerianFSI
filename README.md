@@ -42,8 +42,8 @@ constraint `∇·u = G(ϕ, c)`.
   are divergence, gradient, viscous, saddle-point and resource operators for
   walls with tangential data, velocity inlets and pressure faces on any side,
   with a weighted pressure gauge for closed domains. They are verified
-  algebraically and reproduce the open-channel operators bitwise. No time
-  integrator uses them yet.
+  algebraically and reproduce the open-channel operators bitwise. The
+  predictor-corrector uses them for closed and partially open domains.
 
 ## Installation
 
@@ -248,7 +248,9 @@ resource. It applies to an x-periodic channel `[0, Lx] × [0, Ly]` with:
   vanishes, the pressure is prescribed and the normal velocity is free.
 
 It also applies, without growth, to domains closed by moving walls (see
-[Closed domains](#closed-domains)).
+[Closed domains](#closed-domains)), and, with growth, to domains bounded by
+walls with openings in the bottom and top sides (see
+[Partially open domains](#partially-open-domains)).
 
 The scheme owns its boundary data, and every keyword has an admissible
 default. In the example below, `metrics`, `state`, the cell width `h`, `t`,
@@ -333,8 +335,10 @@ of:
   boundary row is then that of the unit square with the same `h`, and the
   arguments below are cellwise or algebraic, independent of the number of
   cells.
-- **Boundary conditions.** `open_channel_boundary_conditions(boundary)`, or
-  `closed_domain_boundary_conditions(boundary, metrics)` for a closed domain.
+- **Boundary conditions.** `open_channel_boundary_conditions(boundary)`,
+  `closed_domain_boundary_conditions(boundary, metrics)` for a closed domain,
+  or `partially_open_boundary_conditions(boundary, metrics)` for a partially
+  open domain.
 - **Closures.**
 
   | Closure                | Accepted models                                                 |
@@ -391,10 +395,72 @@ context = build_imex_context(metrics, models; numerics=numerics)   # models with
   with a smooth lid. No order is claimed for a lid set impulsively into
   motion.
 
+### Partially open domains
+
+`PartiallyOpenBoundaryData` selects a cavity, or an x-periodic channel,
+bounded by walls with prescribed tangential velocities, whose bottom and top
+sides contain openings. On the faces of an opening the tangential velocity
+vanishes, the normal velocity is free and a pressure datum is prescribed. The
+grid conditions of the gate apply unchanged, and growth is admitted.
+
+```julia
+aperture = BoundaryOpening((0.375, 0.625);   # whole faces of the side y = 0
+    pressure=0.0,                             # pressure datum on the opening
+    phi_inflow=0.0, sigma_inflow=(xx=1.0, yy=1.0, xy=0.0), resource_inflow=1.0)
+boundary = PartiallyOpenBoundaryData(
+    bottom_opening=aperture,                  # and/or top_opening
+    top_velocity=(x, t) -> 16x^2 * (1 - x)^2 * (1 - exp(-(t / 0.25)^2)),  # a smooth lid
+    resource_top=Dirichlet(1.0),              # each side: Neumann(0.0) or Dirichlet(c_D)
+)
+numerics = IMEXNumerics(scheme=StructurePreservingPredictorCorrector(boundary=boundary))
+context = build_imex_context(metrics, models; numerics=numerics)   # growth allowed
+```
+
+- **Openings.** An opening is one interval, or several disjoint intervals, of
+  the coordinate along the side. Every endpoint must be a grid line, so that
+  the opening consists of whole faces. An endpoint between grid lines is
+  refused, never rounded. Openings can be placed only in the bottom and top
+  sides.
+- **Opening data.** The pressure datum and the inflow data (indicator, SPD
+  unimodular tensor, resource) are each a number, one value per face of the
+  opening, or a function `(x, t)`. The inflow data enter only where the flow
+  enters, through the donors of the transport and of the resource operator.
+- **Wall data.** As for closed domains. The tangential velocity of a side must
+  vanish at every vertex of its openings, the junctions with the walls
+  included. Data that do not are refused (at construction when static, at the
+  evaluation that samples them otherwise). The convection then does not
+  depend on the tangential wall data.
+- **Rows of the opening faces.** As on `Γ` of the open channel, with the
+  outward normal of the side: the half-cell normal momentum flux and `G u`,
+  the stress divergence and body force at the face, and the traction load
+  `s_f (2 EX(ν G) − p_f)/d_f`.
+- **Growth.** With at least one opening, `D` has full row rank and `D H` is
+  invertible. Every growth field is then admissible, and by the discrete
+  divergence theorem the net outflow through the openings equals `⟨1, G⟩_W`
+  at every stage. Inflow through part of an opening is admitted. The walls
+  of a side with an opening keep zero normal velocity and carry no flux.
+- **Pressure.** No gauge is needed. Shifting the pressure datum by a constant
+  shifts the diagnostic pressure by that constant and leaves the velocity
+  unchanged.
+- **Ledger.** The advective resource transfer is through the openings. The
+  diffusive transfers of a Dirichlet side are split into its wall faces
+  (`resource_diffusive_wall`) and its opening faces
+  (`resource_diffusive_outlet`).
+- **Time accuracy.** As for closed domains, with opening data twice
+  continuously differentiable in time. A change of sign of the velocity of an
+  opening face changes the donors on that face. The tendencies stay Lipschitz
+  across it, and the argument admits finitely many such events. Sign changes
+  of interior face velocities and changes of the active branch of the
+  limiter of the log tensor are events of the same kind. They keep the
+  order, but make the observed ratios fluctuate, depending on where each
+  event falls within its step. The order is checked numerically against a
+  semi-discrete reference.
+
 ### Established properties
 
 These properties hold for the accepted configurations (with the changes
-listed under [Closed domains](#closed-domains)), in exact arithmetic
+listed under [Closed domains](#closed-domains) and
+[Partially open domains](#partially-open-domains)), in exact arithmetic
 with exact linear solves, each under its own conditions.
 
 - **Elastic admissibility, unconditionally.** For finite `Ψⁿ` and finite stage
@@ -466,7 +532,25 @@ The tests check the following in Float64:
   - walls oscillating in time, with temporal ratios of 4.02, 4.005, 4.001
     and 4.0003 against a semi-discrete reference (8 to 128 steps);
   - atomic rejection and retry, and an elastic disk in a lid-driven cavity
-    (see [Growth benchmarks](#growth-benchmarks)).
+    (see [Growth benchmarks](#growth-benchmarks));
+- on partially open domains:
+  - in rational arithmetic: the rank of `D` and `D H`, unique solvability of
+    the stage systems, the divergence theorem with growth, and the shift of
+    the traction load by `H(κ 1)` under a shift `κ` of the pressure datum;
+  - the rows of the opening faces against their literal formulas (bitwise),
+    a convection independent of the tangential wall data, and one sample of
+    each datum per evaluation;
+  - the strip written as a partially open domain, bitwise identical to
+    `OpenChannelBoundaryData` in the states, the diagnostic pressure and the
+    ledgers;
+  - a reflection of the opening from the bottom side to the top side, and a
+    shift of the pressure datum, both reproduced to `2.5·10⁻¹⁴`;
+  - balances with inflow through part of an aperture, with defects
+    ≤ `5.7·10⁻¹⁶`;
+  - temporal ratios of 3.990, 3.995, 3.998 and 3.999 for the state, and of
+    3.989, 3.995, 3.997 and 3.999 for the diagnostic pressure, on a `4 × 4`
+    cavity with growth, a lid and an aperture (8 to 128 steps), along a
+    trajectory with no sign or limiter-branch changes.
 
 ### Not established or not verified
 
@@ -486,8 +570,9 @@ The tests check the following in Float64:
   of step reductions can always repair a rejected step.
 - **Other configurations.** The configuration gate refuses:
   - anisotropic or non-uniform grids;
-  - boundary configurations other than the open channel and closed domains,
-    such as partial openings, inlets or pressure boundaries on other sides;
+  - boundary configurations other than the open channel, closed domains and
+    partially open domains, such as inlets or openings in the sides
+    `x = 0` and `x = Lx`;
   - growth in a closed domain;
   - three dimensions.
 
@@ -513,6 +598,7 @@ julia --project=scripts/benchmarks/growth scripts/benchmarks/growth/run_homogene
 julia --project=scripts/benchmarks/growth scripts/benchmarks/growth/run_twisted_expansion.jl --phase=graded --study=smoke
 julia --project=scripts/benchmarks/growth scripts/benchmarks/growth/run_kolmogorov_strip.jl --mode=smoke
 julia --project=scripts/benchmarks/growth scripts/benchmarks/growth/run_lid_driven_cavity.jl --mode=smoke
+julia --project=scripts/benchmarks/growth scripts/benchmarks/growth/run_open_cavity.jl --mode=smoke
 ```
 
 Every parameter can be overridden as `--name=value` (lists as `--grids=16,32`).
@@ -528,6 +614,7 @@ and long windows are run only on request.
 | `run_twisted_expansion.jl` | Manufactured solution: an expansion composed with a smooth, area-preserving twist, with a uniform (`--phase=uniform`) or graded (`--phase=graded`) indicator; the graded case uses the volume source | `smoke`, `time`, `stiff` |
 | `run_kolmogorov_strip.jl` | Kolmogorov-type forcing on the open strip: a pure-fluid precursor, a checkpoint, then a continuation with no solid, an elastic disk or a growing disk | `smoke`, `precursor`, `continue`, `laminar` |
 | `run_lid_driven_cavity.jl` | An elastic disk in a closed lid-driven cavity, without growth. The impulsive lid is the setting of Sugiyama et al. (2011); a smooth lid is used for temporal verification | `smoke`, `run` (`--configuration=impulsive` or `smooth`, `--solid=false` for the fluid), `temporal` (smooth lid) |
+| `run_open_cavity.jl` | An elastic disk growing in a lid-driven cavity with an aperture `3/8 ≤ x ≤ 5/8` in its bottom side, through which the volume produced by growth leaves. The lid is ramped smoothly to a constant speed. A verification configuration, not a calibrated model | `smoke`, `run` (`--configuration=control`, `growing` or `faster`), `temporal` (with the joins of the transport counted) |
 
 Shared infrastructure (`src/`): typed parameters with command-line
 overrides, Gauss–Legendre cell and face means, initial profiles,
@@ -556,24 +643,50 @@ semi-discrete reference converged far below the errors):
   `t = 0.5`).** The ratios are 4.010, 3.987 and 3.977 for the complete state,
   4.117, 4.057 and 4.017 for the stress `σ`, and 3.840, 3.915 and 3.957 for
   the mean-zero diagnostic pressure.
+- **Open cavity (`N = 16`, 24–192 steps to `t = 0.75`, across the end of the
+  lid ramp at `t = 0.5`).** For the growing disk the ratios are 4.036, 4.020
+  and 4.009 for the complete state, 4.397, 4.163 and 4.075 for the stress,
+  and 3.780, 3.875 and 3.933 for the diagnostic pressure. The control and the
+  faster growth give state ratios within 0.01 of these, and stress and
+  pressure ratios within 0.06. Along the 192-step runs, face velocities
+  change sign 231–503 times and the limiter of the log tensor changes branch
+  1606–2996 times. The aperture faces change sign only
+  in the control, at the first step from rest. Each change is a join of the
+  right-hand side (see [Partially open domains](#partially-open-domains)).
+- **Open cavity runs (`N = 16, 32` to `t = 2`).** The net outflow through the
+  aperture equals the integrated growth at every stage, with mixture defects
+  ≤ 2.3·10⁻¹³ and phase, complement and resource defects ≤ 3.7·10⁻¹⁵. The
+  constraint residual is ≤ 1.4·10⁻¹⁰, `θ = 1/2` throughout, and there are no
+  rejections. At `N = 32` the volume of the body, `⟨ϕ⟩`, grows from 0.1280
+  to 0.1329 (growing) and to 0.1380 (faster). In the control the lid drives
+  flow in through part of the aperture, and the net flux stays at rounding
+  level.
 
 Limitations:
 
-- **Passive elastic memory.** During a pure-fluid precursor, the log tensor
-  is still transported where `ϕ = 0`, without effect on the flow, and its
-  norm grows. At `N = 32`, `Re = 500`, `r_max` reached 12.9 by `t = 10`.
-  Beyond `r ≈ 18` the stored components are no longer positive definite, and
-  the precursor stops. A hydrodynamics-only precursor is not provided.
-  Insertion resets `B = I`.
+- **Passive elastic memory.** The log tensor is also transported where
+  `ϕ = 0`. There it has no effect on the flow, it is not relaxed, and its
+  norm can grow.
+  - During a pure-fluid Kolmogorov precursor at `N = 32`, `Re = 500`,
+    `r_max` reached 12.9 by `t = 10`. Beyond `r ≈ 18` the stored components
+    are no longer positive definite, and the precursor stops. A
+    hydrodynamics-only precursor is not provided. Insertion resets `B = I`.
+  - In the open cavity at `N = 32`, `r_max` is 3.5, 3.9 and 4.6 at
+    `t = 0.5, 1, 2`, always in fluid cells (`ϕ < 10⁻⁷`), first under the lid
+    and then near the right wall. At the same times, `r` stays below 0.8
+    inside the disk (`ϕ ≥ 0.5`).
+  - The formulation includes no relaxation of this memory, and none is added.
 - **No regime claims.** The Kolmogorov drivers make no claim about the flow
   regime (unsteady, periodic or chaotic).
 - **Manufactured force.** The force is sampled pointwise at the velocity
   points, as for every body force of the scheme.
-- **Grid and boundaries.** x-periodic rectangles with square cells, and
-  closed domains without growth, are accepted. Partial openings, inlets and
-  pressure boundaries on other sides are outside the verified configurations.
-  Benchmarks that need them (a growing disk in a partially open cavity, a
-  channel obstructed by growth) are not provided.
+- **Grid and boundaries.** The verified configurations use square cells.
+  They are x-periodic rectangles, closed domains without growth, and
+  partially open domains with openings in the bottom and top sides. Openings
+  in the sides `x = 0` and `x = Lx`, and velocity inlets, are not. Benchmarks
+  that need them (a channel obstructed by growth) are not provided.
+- **Open cavity.** No physical calibration is made. The runs are short
+  (`t ≤ 2`), and longer runs and finer grids are not reported.
 - **Lid-driven cavity: elastic runs over longer times.** Runs of the elastic
   disk to `t = 8.2` complete with exact ledgers and admissible tensors, but
   with the impulsive lid the flow does not stay physical. From `t ≈ 3.5` the
