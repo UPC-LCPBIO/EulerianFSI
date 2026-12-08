@@ -15,8 +15,8 @@ end
 """Weighted L2 norm `sqrt(sum_K |K| f_K^2)` of a cell field."""
 cell_norm(f, metrics) = sqrt(cell_integral(f .^ 2, metrics))
 
-"""Velocity vector of `(U, V)` in the unknown layout of the open-channel operators."""
-velocity_vector(U, V, context) = open_channel_velocity_vector(context.scheme_operators, U, V)
+"""Velocity vector of `(U, V)` in the unknown layout of the scheme's operators."""
+velocity_vector(U, V, context) = _reference_velocity_vector(context.scheme_operators, U, V)
 
 """`M`-norm `sqrt(u' M u)` of a velocity difference given as MAC arrays."""
 function velocity_mass_norm(U, V, context)

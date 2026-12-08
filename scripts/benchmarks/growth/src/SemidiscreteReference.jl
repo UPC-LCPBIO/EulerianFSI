@@ -42,6 +42,39 @@ function semidiscrete_fsi_state(z::SemidiscreteState)
     return FSIState(copy(z.U), copy(z.V), copy(z.phi), copy(z.resource), sxx, syy, sxy)
 end
 
+# Velocity layout and pressure operator of the scheme's operators: the open
+# channel (D H invertible) and the closed domains of the classified operators
+# (D H singular with the constants as kernel; mean-zero gauge).
+_reference_velocity_vector(ops::OpenChannelMACOperators, U, V) = open_channel_velocity_vector(ops, U, V)
+_reference_velocity_vector(ops::ClassifiedMACOperators, U, V) = classified_velocity_vector(ops, U, V)
+_reference_velocity_arrays!(U, V, ops::OpenChannelMACOperators, u) = open_channel_velocity_arrays!(U, V, ops, u)
+_reference_velocity_arrays!(U, V, ops::ClassifiedMACOperators, u) = classified_velocity_arrays!(U, V, ops, u)
+
+_is_closed(ops::OpenChannelMACOperators) = false
+_is_closed(ops::ClassifiedMACOperators) = isempty(ops.pressure_faces)
+
+"""
+Dense solver `(g, scale) -> p` of `D H p = g`. With `D H` invertible it is the
+LU factorization of `D H`. On a closed domain it solves the system bordered
+by `<1, p>_W = 0`, after checking `|<1, g>_W| <= 64 n eps scale`; an
+incompatible `g` raises an `ArgumentError` (the multiplier never absorbs it).
+"""
+function _dense_pressure_solver(ops, D, H, W)
+    nc = length(W)
+    if _is_closed(ops)
+        bordered = lu([Matrix(D * H) ones(nc); transpose(W) 0.0])
+        return function (g, scale)
+            defect = sum(W .* g)
+            abs(defect) <= 64 * nc * eps(Float64) * scale || throw(ArgumentError(
+                "Incompatible data on a closed domain: <1, g>_W = $defect (scale $scale)."
+            ))
+            return (bordered \ vcat(g, 0.0))[1:nc]
+        end
+    end
+    DHf = lu(Matrix(D * H))
+    return (g, scale) -> DHf \ g
+end
+
 raw"""
     semidiscrete_reference(context, z0, t0, T; substeps) -> SemidiscreteState
 
@@ -61,6 +94,12 @@ same semi-discrete equations as the scheme; only the time integrator differs.
 `D H` is factorized densely, which is practical for grids up to about
 `64 x 64`. Convergence of the reference in `substeps` must be checked by the
 caller (e.g. by comparing with `2 substeps`).
+
+On a closed domain (`ClosedDomainBoundaryData`) `D H` is singular and
+`(D H)^{-1}` is the solution operator in the gauge `<1, p>_W = 0`, applied
+to compatible data only: `D x` is compatible for every `x`, and `G = 0`
+under the required `NoGrowth`. The projection is then the `M`-orthogonal
+projection onto `ker D` (`H p` is `M`-orthogonal to `ker D`).
 """
 function semidiscrete_reference(context, z0::SemidiscreteState, t0::Real, T::Real; substeps::Integer)
     substeps >= 1 || throw(ArgumentError("substeps must be positive."))
@@ -71,14 +110,16 @@ function semidiscrete_reference(context, z0::SemidiscreteState, t0::Real, T::Rea
     D = F0.D
     H = F0.H
     W = F0.cell_volume
-    DHf = lu(Matrix(D * H))
-    lift(g) = H * (DHf \ g)
-    project(x) = x .- lift(D * x)
     ops = context.scheme_operators
+    solve = _dense_pressure_solver(ops, D, H, W)
+    closed = _is_closed(ops)
+    absD = abs.(D)
+    lift(g) = H * solve(g, closed ? sum(W .* abs.(g)) : 0.0)
+    project(x) = x .- H * solve(D * x, closed ? sum(W .* (absD * abs.(x))) : 0.0)
     function velocity_arrays(u)
         U = zeros(Nx + 1, Ny)
         V = zeros(Nx, Ny + 1)
-        open_channel_velocity_arrays!(U, V, ops, u)
+        _reference_velocity_arrays!(U, V, ops, u)
         return U, V
     end
     function unpack(z)
@@ -101,7 +142,7 @@ function semidiscrete_reference(context, z0::SemidiscreteState, t0::Real, T::Rea
         mass = W .* vec(c)
         return vcat(vec(F.R), vec(F.Jp), vec(F.Jq), F.A * mass .+ F.s, project(F.E .+ F.L * F.u))
     end
-    u0 = open_channel_velocity_vector(ops, z0.U, z0.V)
+    u0 = _reference_velocity_vector(ops, z0.U, z0.V)
     z = vcat(vec(z0.phi), vec(z0.psi_p), vec(z0.psi_q), W .* vec(z0.resource), project(u0))
     k = (Float64(T) - Float64(t0)) / substeps
     t = Float64(t0)
@@ -129,7 +170,9 @@ Pressure of the semi-discrete system at the compatible state `z` and time
 
 with the partial derivatives of the growth law. This is the diagnostic
 pressure of the scheme evaluated on the reference state, computed here from
-`predictor_corrector_tendencies` and `growth_source_derivatives!`.
+`predictor_corrector_tendencies` and `growth_source_derivatives!`. On a
+closed domain the pressure is the one with `<1, p>_W = 0`, from a dense
+bordered solve after the compatibility check of `_dense_pressure_solver`.
 """
 function semidiscrete_pressure(context, z::SemidiscreteState, t::Real)
     F = predictor_corrector_tendencies(z.phi, z.psi_p, z.psi_q, z.resource, z.U, z.V, t, context)
@@ -138,7 +181,16 @@ function semidiscrete_pressure(context, z::SemidiscreteState, t::Real)
     G_c = similar(z.phi)
     growth_source_derivatives!(G_phi, G_c, context.models.growth_source, z.phi, z.resource)
     resource_rate = (F.A * (W .* vec(z.resource)) .+ F.s) ./ W
-    rhs = F.D * (F.E .+ F.L * F.u) .- vec(G_phi) .* vec(F.R) .- vec(G_c) .* resource_rate
-    p = Matrix(F.D * F.H) \ rhs
+    acceleration = F.E .+ F.L * F.u
+    a = vec(G_phi) .* vec(F.R)
+    b = vec(G_c) .* resource_rate
+    rhs = F.D * acceleration .- a .- b
+    ops = context.scheme_operators
+    if _is_closed(ops)
+        scale = sum(W .* (abs.(F.D) * abs.(acceleration) .+ abs.(a) .+ abs.(b)))
+        p = _dense_pressure_solver(ops, F.D, F.H, W)(rhs, scale)
+    else
+        p = Matrix(F.D * F.H) \ rhs
+    end
     return reshape(p, size(z.phi))
 end

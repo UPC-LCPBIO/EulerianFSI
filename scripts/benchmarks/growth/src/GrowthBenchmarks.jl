@@ -24,6 +24,7 @@ using TOML
 
 using EulerianFSI
 using EulerianFSI.OpenChannelOperators
+using EulerianFSI.ClassifiedBoundaryOperators
 using EulerianFSI.LogStructureTensor
 using EulerianFSI.StructureTensor: structure_tensor_diagnostics
 using EulerianFSI.GrowthModels: growth_source!, growth_source_derivatives!
@@ -45,5 +46,6 @@ include("references/TwistedExpansion.jl")
 include("ManufacturedForcing.jl")
 include("cases/TwistedExpansionCase.jl")
 include("cases/KolmogorovStripCase.jl")
+include("cases/LidDrivenCavityCase.jl")
 
 end # module GrowthBenchmarks
