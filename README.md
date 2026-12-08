@@ -427,9 +427,9 @@ context = build_imex_context(metrics, models; numerics=numerics)   # growth allo
   enters, through the donors of the transport and of the resource operator.
 - **Wall data.** As for closed domains. The tangential velocity of a side must
   vanish at every vertex of its openings, the junctions with the walls
-  included. Data that do not are refused (at construction when static, at the
-  evaluation that samples them otherwise). The convection then does not
-  depend on the tangential wall data.
+  included. Data that do not are refused: static data when the context is
+  built, functions at the evaluation that samples them. The convection then
+  does not depend on the tangential wall data.
 - **Rows of the opening faces.** As on `Γ` of the open channel, with the
   outward normal of the side: the half-cell normal momentum flux and `G u`,
   the stress divergence and body force at the face, and the traction load
