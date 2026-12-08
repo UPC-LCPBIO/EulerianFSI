@@ -38,6 +38,12 @@ constraint `∇·u = G(ϕ, c)`.
     (`GeometricStructureExtension`).
 - **Linear solvers:** sparse direct or GMRES for the stage systems, with an
   algebraic-multigrid-preconditioned projection.
+- **Face-classified MAC operators** (`ClassifiedBoundaryOperators`): these
+  are divergence, gradient, viscous, saddle-point and resource operators for
+  walls with tangential data, velocity inlets and pressure faces on any side,
+  with a weighted pressure gauge for closed domains. They are verified
+  algebraically and reproduce the open-channel operators bitwise. No time
+  integrator uses them yet.
 
 ## Installation
 

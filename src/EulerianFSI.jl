@@ -8,7 +8,8 @@ response.
 The package is organized in three layers:
 
 - finite-difference infrastructure (`MeshGeneration`, `BoundaryConditions`,
-  `Operators`, `Projection`, and `OpenChannelOperators`);
+  `Operators`, `Projection`, `OpenChannelOperators` and
+  `ClassifiedBoundaryOperators`);
 - transport and constitutive models for momentum, resource, interface, growth,
   and structural mechanics;
 - `TimeIntegrationIMEX`, which coordinates the coupled one-velocity model.
@@ -28,6 +29,7 @@ include("MeshGeneration.jl")
 include("Operators.jl")
 include("Projection.jl")
 include("OpenChannelOperators.jl")
+include("ClassifiedBoundaryOperators.jl")
 
 # ==============================================================================
 # TRANSPORT AND GEOMETRY
@@ -62,6 +64,7 @@ using .MeshGeneration
 using .Operators
 using .Projection
 using .OpenChannelOperators
+using .ClassifiedBoundaryOperators
 using .MomentumTransport
 using .ResourceTransport
 using .InterfaceInitialization
@@ -83,6 +86,7 @@ export BoundaryConditions,
        Operators,
        Projection,
        OpenChannelOperators,
+       ClassifiedBoundaryOperators,
        MomentumTransport,
        ResourceTransport,
        InterfaceInitialization,
