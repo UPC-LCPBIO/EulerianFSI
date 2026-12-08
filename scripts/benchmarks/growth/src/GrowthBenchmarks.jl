@@ -19,6 +19,7 @@ using LinearAlgebra
 using Printf
 using SparseArrays
 using SHA
+using ForwardDiff
 using TOML
 
 using EulerianFSI
@@ -26,6 +27,8 @@ using EulerianFSI.OpenChannelOperators
 using EulerianFSI.LogStructureTensor
 using EulerianFSI.StructureTensor: structure_tensor_diagnostics
 using EulerianFSI.GrowthModels: growth_source!, growth_source_derivatives!
+using EulerianFSI.TransportConstitutive: AbstractBodyForce
+import EulerianFSI.TransportConstitutive: body_force!
 
 include("Provenance.jl")
 include("Parameters.jl")
@@ -38,5 +41,7 @@ include("Checkpoint.jl")
 include("SemidiscreteReference.jl")
 include("references/HomogeneousExpansion.jl")
 include("cases/HomogeneousExpansionCase.jl")
+include("references/TwistedExpansion.jl")
+include("ManufacturedForcing.jl")
 
 end # module GrowthBenchmarks
