@@ -244,9 +244,9 @@ mutable struct FSIState
     sigma_xy::Matrix{Float64}
 end
 
-# Backward compatibility: the 6-array state used by the FTaC benchmarks has
-# no transported resource. It is initialized to zero; this state is only
-# suitable for configurations without resource-dependent growth.
+# Backward compatibility: the 6-array state, used by the benchmarks without a
+# resource, has no transported resource. It is initialized to zero; this
+# state is only suitable for configurations without resource-dependent growth.
 function FSIState(U, V, phi, sigma_xx, sigma_yy, sigma_xy)
     return FSIState(U, V, phi, zeros(Float64, size(phi)), sigma_xx, sigma_yy, sigma_xy)
 end
@@ -274,7 +274,7 @@ struct FSIBoundaryConditions{BU,BV,BQ,BP,BC,BS}
     end
 end
 
-# Backward compatibility: for no-resource FTaC cases, reuse the phase-field
+# Backward compatibility: for cases without a resource, reuse the phase-field
 # boundary setup. For simulations transporting c, always specify its BCs
 # explicitly using the 6-argument constructor above.
 FSIBoundaryConditions(U, V, correction, phi, sigma) =
@@ -1234,8 +1234,9 @@ function _resource_explicit_tendency!(work::IMEXWorkspace, s::Int, context::IMEX
     if models.growth_source isa NoGrowth &&
        models.diffusivity isa NoDiffusion &&
        models.resource_consumption isa NoResourceConsumption
-        # Resource is absent from the original FTaC system. Avoid imposing
-        # scalar inflow BCs on a field that has no physical role in that case.
+        # Resource is absent from the original system without growth,
+        # diffusion or consumption. Avoid imposing scalar inflow BCs on a
+        # field that has no physical role in that case.
         fill!(work.E_c[s], 0.0)
     else
         resource_sink!(

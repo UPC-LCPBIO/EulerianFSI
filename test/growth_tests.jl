@@ -141,7 +141,7 @@ end
     @test all(isfinite, state.sigma_xx)
 end
 
-@testset "Original FTaC no-growth integration path" begin
+@testset "Original no-growth integration path without a resource" begin
     grid = generate_grid(1.0, 1.0, 8, 8; stretch_x=:uniform, stretch_y=:uniform)
     metrics = build_mesh_metrics(grid; periodic_x=true, periodic_y=true)
     bc = BoundaryConditionSetup(Periodic(), Periodic(), Periodic(), Periodic())

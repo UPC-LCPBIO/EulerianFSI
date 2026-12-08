@@ -11,12 +11,12 @@
 #   - elastic stress phi G_e (sigma - I), constant viscosity, no relaxation.
 #
 # The default `--scheme=sp` uses StructurePreservingSSPIMEX2 with the open
-# outlet; `--scheme=ftac` runs the four-stage IMEX fractional-step scheme on
-# the same problem.
+# outlet; `--scheme=fractional_step` runs the four-stage IMEX fractional-step
+# scheme on the same problem.
 #
 # Usage:
 #   julia --project=. scripts/benchmarks/run_biofilm_growth.jl \
-#         [--scheme=sp|ftac] [--N=32] [--T=4] [--dt=...] [--open-outlet=true|false] \
+#         [--scheme=sp|fractional_step] [--N=32] [--T=4] [--dt=...] [--open-outlet=true|false] \
 #         [--solver=iterative|direct] [--max-rejections=30] [--output-root=...]
 #
 # The diagnostics written up to a failure are kept, and a failed simulation
@@ -78,7 +78,7 @@ function parse_args!(cfg::GrowthConfig, args)
             throw(ArgumentError("Unknown command-line option: $arg"))
         end
     end
-    cfg.scheme in (:sp, :ftac) || throw(ArgumentError("--scheme must be sp or ftac."))
+    cfg.scheme in (:sp, :fractional_step) || throw(ArgumentError("--scheme must be sp or fractional_step."))
     cfg.solver in (:iterative, :direct) || throw(ArgumentError("--solver must be iterative or direct."))
     cfg.N >= 8 || throw(ArgumentError("N must be at least 8."))
     cfg.T > 0 || throw(ArgumentError("T must be positive."))
@@ -144,7 +144,7 @@ function run_benchmark(cfg::GrowthConfig)
     fill!(work.correction, 0.0)
 
     dt0 = isnan(cfg.dt) ? 0.1 / N : cfg.dt
-    tag = cfg.scheme === :sp ? (cfg.open_outlet ? "sp_open_outlet" : "sp") : "ftac"
+    tag = cfg.scheme === :sp ? (cfg.open_outlet ? "sp_open_outlet" : "sp") : "fractional_step"
     output_dir = joinpath(cfg.output_root, "$(tag)_$(cfg.solver)_N$(N)")
     mkpath(output_dir)
 

@@ -117,7 +117,7 @@ end
     end
 end
 
-@testset "UWCDI: alpha = N is the manuscript compression alpha_h = 1/h" begin
+@testset "UWCDI: alpha = N is the consistent compression alpha_h = 1/h" begin
     # On the unit square, PirozzoliUWCDIPhaseField(N) gives every interior face
     # the flux F = u b + |u| beta b (1 - b) with donor b and
     # beta = (n_f . n_Kf) / alpha_h = h (n_f . n_Kf).
@@ -247,8 +247,11 @@ function _uniform_rational_geometry(n)
     return _OC.OpenChannelGeometry(n, n, fill(h, n), fill(h, n), fill(h, n + 1), fill(h, n + 1)), h
 end
 
-"""Reference rows of the manuscript operators on the uniform N x N channel."""
-function _manuscript_rows(n)
+"""
+Reference rows of the channel operators on the uniform N x N channel, written
+out independently of their assembly.
+"""
+function _reference_channel_rows(n)
     h = big(1) // n
     m = n * n
     unit(k, len) = (v = zeros(_QQ, len); v[k] = 1; v)
@@ -304,13 +307,13 @@ end
     for n in (3, 4, 5)
         geometry, h = _uniform_rational_geometry(n)
         ops = build_open_channel_operators(geometry)
-        ref = _manuscript_rows(n)
+        ref = _reference_channel_rows(n)
         m = n * n
         D = Matrix(ops.D)
         Hm = Matrix(ops.H)
         M = Diagonal(ops.velocity_mass)
         W = Diagonal(ops.cell_volume)
-        # Divergence, gradient and masses are those of the manuscript.
+        # Divergence, gradient and masses are those of the reference rows.
         @test D == ref.D
         @test Hm == ref.H
         @test ops.velocity_mass == vcat(fill(h^2, 2m - n), fill(h^2 / 2, n))
@@ -331,7 +334,7 @@ end
         P = Matrix{_QQ}(I, 2m, 2m) - B * D
         @test D * B == Matrix{_QQ}(I, m, m)
         @test iszero(P * Hm) && iszero(D * P) && P * P == P
-        # The viscous operator equals the manuscript rows for a variable
+        # The viscous operator equals the reference rows for a variable
         # viscosity and satisfies the work identity -M L = Gram form.
         L = Matrix(build_open_channel_viscous_operator(ops, ref.nu_cells))
         @test L == ref.L

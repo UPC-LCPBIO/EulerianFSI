@@ -81,9 +81,9 @@ Base.@kwdef mutable struct BenchmarkConfig
     sigma_extension_exponent::Float64 = 4.0
     sigma_safety_cutoff::Float64 = 1e-6
 
-    # Time integrator: `:ftac` is the four-stage IMEX fractional-step scheme
-    # (default); `:sp` is StructurePreservingSSPIMEX2, which requires UWCDI.
-    scheme::Symbol = :ftac
+    # Time integrator: `:fractional_step` is the four-stage IMEX fractional-step
+    # scheme (default); `:sp` is StructurePreservingSSPIMEX2, which requires UWCDI.
+    scheme::Symbol = :fractional_step
 
     # Time interval.
     T::Float64 = 20.0
@@ -212,8 +212,8 @@ function validate_config(cfg::BenchmarkConfig)
     cfg.phase_field in (:current_cdi, :acdi, :uwcdi) || throw(ArgumentError(
         "phase_field must be :current_cdi, :acdi, or :uwcdi."
     ))
-    cfg.scheme in (:ftac, :sp) || throw(ArgumentError("scheme must be :ftac or :sp."))
-    (cfg.scheme === :ftac || cfg.phase_field === :uwcdi) || throw(ArgumentError(
+    cfg.scheme in (:fractional_step, :sp) || throw(ArgumentError("scheme must be :fractional_step or :sp."))
+    (cfg.scheme === :fractional_step || cfg.phase_field === :uwcdi) || throw(ArgumentError(
         "--scheme=sp requires --phase-field=uwcdi."
     ))
     cfg.acdi_epsilon_over_h > 0.5 || throw(ArgumentError(
