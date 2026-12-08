@@ -276,6 +276,29 @@ function _cb_image_side_data(data::NamedTuple, s::Symbol)
     return NamedTuple{Tuple(first.(kept))}(Tuple(last.(kept)))
 end
 
+# A sequence of symmetries, applied from the first to the last: a transposition
+# followed by a reflection is a quarter turn, the two reflections together a
+# half turn.
+_cb_image(g::ClassifiedMACGeometry, seq::Tuple) = foldl(_cb_image, seq; init=g)
+_cb_image_faces(U, V, seq::Tuple, sign) = foldl((UV, s) -> _cb_image_faces(UV..., s, sign), seq; init=(U, V))
+_cb_image_cells(z, seq::Tuple) = foldl(_cb_image_cells, seq; init=z)
+_cb_image_side_data(data::NamedTuple, seq::Tuple) = foldl(_cb_image_side_data, seq; init=data)
+function _cb_image_vertices(q::AbstractVector, ops, seq::Tuple)
+    for s in seq
+        q = _cb_image_vertices(q, ops, s)
+        ops = build_classified_operators(_cb_image(ops.geometry, s))
+    end
+    return q
+end
+function _cb_image_traces(tau, ops, opsB, seq::Tuple)
+    for s in seq
+        next = build_classified_operators(_cb_image(ops.geometry, s))
+        tau = _cb_image_traces(tau, ops, next, s)
+        ops = next
+    end
+    return tau
+end
+
 """Resource data of a configuration: inflow on every side with inlet or pressure faces, Dirichlet on some."""
 function _cb_resource_data(g::ClassifiedMACGeometry)
     inflow = Pair{Symbol,Vector{_CQ}}[]
@@ -529,7 +552,12 @@ end
 # ------------------------------------------------------------------------------
 
 @testset "Classified operators: rotation and reflection equivalence" begin
-    for (name, _) in _CB_CONFIGURATIONS, s in (:transpose, :reflect_x, :reflect_y)
+    # Every symmetry of the square other than the identity: the reflections in
+    # x, in y and in the diagonal (transposition), the quarter turns in both
+    # senses, the half turn and the reflection in the antidiagonal.
+    symmetries = (:transpose, :reflect_x, :reflect_y, (:transpose, :reflect_x), (:transpose, :reflect_y),
+                  (:reflect_x, :reflect_y), (:transpose, :reflect_x, :reflect_y))
+    for (name, _) in _CB_CONFIGURATIONS, s in symmetries
         g = _cb_configuration(name)
         ops = build_classified_operators(g)
         gB = _cb_image(g, s)
@@ -1013,12 +1041,13 @@ end
 # ------------------------------------------------------------------------------
 
 @testset "Classified operators: indicator bounds and balances with several inflow sides" begin
-    # Closed box with inflow and outflow through every side (inlets and
-    # pressure faces), non-solenoidal face velocities and inflow data in
-    # [0, 1]: at Courant number one over all faces, prescribed ones included,
-    # one forward-Euler value and one Heun value stay in [0, 1], and the
-    # indicator integral changes by the realized-divergence production minus
-    # the boundary outflow of the UWCDI fluxes.
+    # Bounded box (no periodic direction) with inflow and outflow through every
+    # side, as through inlets and pressure faces: random non-solenoidal face
+    # velocities and inflow data in [0, 1]. At Courant number one over all
+    # faces, prescribed ones included, one forward-Euler value and one Heun
+    # value stay in [0, 1], and the indicator integral changes by the
+    # realized-divergence production minus the boundary outflow of the UWCDI
+    # fluxes.
     model_alpha = (1.0, 12.0)
     Nx, Ny = 12, 10
     grid = generate_grid(1.2, 1.0, Nx, Ny; stretch_x=:uniform, stretch_y=:uniform)
