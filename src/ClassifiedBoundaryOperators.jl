@@ -65,9 +65,11 @@ top, every operator coincides with the corresponding operator of
 `OpenChannelOperators` and of `ResourceTransport.assemble_resource_mass_operator`,
 assembled in the same order of floating-point operations. Assembly is generic
 in the number type, so that the exact identities can be checked in rational
-arithmetic. These operators are algebraic infrastructure: no time integrator
-uses them yet, and a configuration may use them only once its boundary
-treatment has been verified.
+arithmetic. A configuration may use these operators only once its boundary
+treatment has been verified: `StructurePreservingPredictorCorrector` uses them
+for closed domains (`ClosedDomainBoundaryData`), bounded by walls with
+prescribed tangential velocities, where the pressure carries the gauge of
+[`solve_classified_saddle`](@ref) and [`solve_classified_pressure`](@ref).
 """
 module ClassifiedBoundaryOperators
 
