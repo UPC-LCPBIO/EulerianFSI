@@ -1,0 +1,10 @@
+# Tests of the growth benchmark infrastructure and references. Run with
+#
+#   julia --project=scripts/benchmarks/growth scripts/benchmarks/growth/test/runtests.jl
+#
+# from the repository root.
+
+include(joinpath(@__DIR__, "..", "src", "GrowthBenchmarks.jl"))
+using .GrowthBenchmarks
+
+include(joinpath(@__DIR__, "infrastructure_tests.jl"))
