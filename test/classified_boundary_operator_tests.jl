@@ -439,11 +439,43 @@ end
         dissipation = sum(N.diag .* (ex .^ 2 .+ ey .^ 2)) + sum(Q.diag .* es .^ 2)
         boundary_power = sum(N.diag .* (ax .* ex .+ ay .* ey)) + sum(Q.diag .* as .* es)
         @test u' * M * (L * u .+ l) == -dissipation + boundary_power
-        # Vertex control areas tile the rectangle; velocity masses and cell
-        # volumes do too.
+        # Vertex control areas and cell volumes tile the rectangle; for the
+        # velocity control volumes see the next testset.
         area = sum(g.dx_c) * sum(g.dy_c)
         @test sum(ops.corner_weight) == area
         @test sum(ops.cell_volume) == area
+    end
+end
+
+@testset "Classified operators: velocity control volumes and the masses of the free unknowns" begin
+    # Every geometric x-face (each periodic seam once) has the control volume
+    # dx_f dy_c, halved on a bounded side, and these volumes tile the
+    # rectangle; likewise in y. The velocity mass of a free unknown is the
+    # control volume of its face, so the masses of the free unknowns sum to
+    # twice the area minus the control volumes of the prescribed faces: they
+    # tile the rectangle in each direction only when no face is prescribed.
+    for (name, _) in _CB_CONFIGURATIONS
+        g = _cb_configuration(name)
+        ops = build_classified_operators(g)
+        area = sum(g.dx_c) * sum(g.dy_c)
+        xvolume(i, j) = (!g.periodic_x && (i == 1 || i == g.Nx + 1) ? g.dx_f[i] / 2 : g.dx_f[i]) * g.dy_c[j]
+        yvolume(i, j) = g.dx_c[i] * (!g.periodic_y && (j == 1 || j == g.Ny + 1) ? g.dy_f[j] / 2 : g.dy_f[j])
+        xfaces = [(i, j) for i in 1:(g.periodic_x ? g.Nx : g.Nx + 1) for j in 1:g.Ny]
+        yfaces = [(i, j) for i in 1:g.Nx for j in 1:(g.periodic_y ? g.Ny : g.Ny + 1)]
+        @test sum(xvolume(f...) for f in xfaces) == area
+        @test sum(yvolume(f...) for f in yfaces) == area
+        free_x = [f for f in xfaces if ops.xfree[f...] > 0]
+        free_y = [f for f in yfaces if ops.yfree[f...] > 0]
+        @test length(free_x) + length(free_y) == ops.nfree
+        @test all(ops.velocity_mass[ops.xfree[f...]] == xvolume(f...) for f in free_x)
+        @test all(ops.velocity_mass[ops.yfree[f...]] == yvolume(f...) for f in free_y)
+        prescribed_x = sum((xvolume(f...) for f in xfaces if ops.xfree[f...] == 0); init=zero(_CQ))
+        prescribed_y = sum((yvolume(f...) for f in yfaces if ops.yfree[f...] == 0); init=zero(_CQ))
+        @test sum(ops.velocity_mass[ops.xfree[f...]] for f in free_x) == area - prescribed_x
+        @test sum(ops.velocity_mass[ops.yfree[f...]] for f in free_y) == area - prescribed_y
+        @test sum(ops.velocity_mass) == 2 * area - prescribed_x - prescribed_y
+        # Only the torus has no prescribed face.
+        @test iszero(prescribed_x + prescribed_y) == (name == "torus")
     end
 end
 
@@ -1011,6 +1043,13 @@ end
         y = [_CQ(2 + i - j, 3) for i in 1:g.Nx, j in 1:g.Ny]
         transfers = classified_resource_boundary_transfers(ops, U, V, y, Dr; inflow=inflow, dirichlet=dirichlet)
         @test sum(A * (ops.cell_volume .* vec(y)) .+ s) == -sum(ops.cell_volume .* vec(d) .* vec(y)) - transfers.total
+        # With a volume source S_c >= 0 the load is s + W S_c, and
+        # sum(A W y + s + W S_c) = <1, S_c>_W - <d, y>_W - outward boundary transfers.
+        source = [_CQ(mod(i + 2j, 4), 3) for i in 1:g.Nx, j in 1:g.Ny]
+        @test any(>(0), source) && all(>=(0), source)
+        load = s .+ ops.cell_volume .* vec(source)
+        @test sum(A * (ops.cell_volume .* vec(y)) .+ load) ==
+              sum(ops.cell_volume .* vec(source)) - sum(ops.cell_volume .* vec(d) .* vec(y)) - transfers.total
         # The configurations with inlets have inflow through prescribed faces.
         if name in ("inlet channel", "mixed", "inlet box")
             @test any(<(0), values(transfers.advective)) || any(s .> 0)
