@@ -839,7 +839,7 @@ end
     refuse(build_mesh_metrics(generate_grid(1.0, 1.0, N, N; stretch_y=:chebyshev_edges); periodic_x=true, periodic_y=false))
     refuse(build_mesh_metrics(generate_grid(1.0, 1.0, N, N + 1); periodic_x=true, periodic_y=false))
     refuse(build_mesh_metrics(generate_grid(2.0, 1.0, N, N); periodic_x=true, periodic_y=false))
-    refuse(build_mesh_metrics(generate_grid(2.0, 2.0, N, N); periodic_x=true, periodic_y=false))
+    refuse(build_mesh_metrics(generate_grid(1.0, 2.0, N, N); periodic_x=true, periodic_y=false))
     refuse(build_mesh_metrics(generate_grid(1.0, 1.0, N, N); periodic_x=false, periodic_y=false))
     refuse(build_mesh_metrics(generate_grid(1.0, 1.0, 2, 2); periodic_x=true, periodic_y=false))
     # Other boundary conditions.

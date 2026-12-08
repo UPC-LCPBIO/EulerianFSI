@@ -360,14 +360,15 @@ raw"""
     StructurePreservingPredictorCorrector(; boundary=OpenChannelBoundaryData(),
                                           cfl_max=1.0, max_rejections=30)
 
-Linearly implicit predictor-corrector for an x-periodic channel with a no-slip
-wall `Gamma_0` at `y = 0` and an open boundary `Gamma` at `y = 1`, with
-resource-driven isotropic growth. The discrete state is
-`Y = (phi, Psi, c, u)`: the indicator `phi`, the trace-free logarithm
-`Psi = log B = [p q; q -p]` of the elastic tensor, the resource `c` (advanced
-in mass form `m = W c`) and the MAC velocity `u`, whose unknowns include the
-normal velocities on `Gamma` (see `OpenChannelOperators`). One step from a
-compatible state `Y^n` (`D u^n = G^n`) at `t^n` is:
+Linearly implicit predictor-corrector for an x-periodic channel
+`[0, Lx] x [0, Ly]` with a no-slip wall `Gamma_0` at `y = 0` and an open
+boundary `Gamma` at `y = Ly`, with resource-driven isotropic growth. The
+discrete state is `Y = (phi, Psi, c, u)`: the indicator `phi`, the
+trace-free logarithm `Psi = log B = [p q; q -p]` of the elastic tensor, the
+resource `c` (advanced in mass form `m = W c`) and the MAC velocity `u`,
+whose unknowns include the normal velocities on `Gamma` (see
+`OpenChannelOperators`). One step from a compatible state `Y^n`
+(`D u^n = G^n`) at `t^n` is:
 
 1. Reject with `InadmissibleTimeStep` (stage 1) if `C_h(u^n, dt) > cfl_max`,
    before any evaluation or solve.
@@ -452,16 +453,24 @@ its closure:
 
 with `IsotropicGrowthTensor()`, `NoRelaxation()`, `NoCapillarity()`, any body
 force and `structure_extension = NoStructureExtension()`. The compression
-parameter `alpha >= 1` is `alpha_h`; `alpha = N = 1/h` gives the consistent
-choice, while the structural properties hold for every `alpha >= 1`.
+parameter `alpha >= 1` is `alpha_h`; `alpha = 1/h` (`N` on the `N x N` unit
+square) gives the consistent choice, while the structural properties hold for
+every `alpha >= 1`.
 Boundary data are owned by `boundary` (see `OpenChannelBoundaryData`), and
 the boundary conditions must be `open_channel_boundary_conditions(boundary)`.
 
-Verified configuration. The scheme is accepted only on the unit square,
-periodic in `x`, on a uniform `N x N` grid with `N >= 3`, which is the
-configuration of its analysis. Rectangular, anisotropic or non-uniform grids
-and other boundary configurations are representable by the operators but are
-not verified and are refused.
+Verified configuration. The scheme is accepted only on an x-periodic
+rectangle `[0, Lx] x [0, Ly]`, with `Gamma_0` at `y = 0` and `Gamma` at
+`y = Ly`, on a uniform grid of square cells, `h = Lx/Nx = Ly/Ny`, with
+`Nx, Ny >= 3`; the unit square with `N x N` cells is the case `Lx = Ly = 1`.
+Every stencil, Courant number and boundary row is then that of the unit
+square with the same `h`, and the arguments for the properties below are
+cellwise or algebraic: none depends on the number of cells in either
+direction. This transfer is checked numerically: a rectangle `[0, k] x [0, 1]`
+reproduces `k` copies of the unit square to rounding, and the fixed-grid
+temporal ratios on rectangles with `Nx != Ny` are those of the square.
+Anisotropic or non-uniform grids and other boundary configurations are
+representable by the operators but are not verified and are refused.
 
 Established properties. They hold for the verified configuration in exact
 arithmetic with exact linear solves, each under its own conditions:
@@ -488,7 +497,7 @@ arithmetic with exact linear solves, each under its own conditions:
 - Fixed-grid second order in time, including the stress and the diagnostic
   pressure, under the regularity assumptions of the analysis and for
   sufficiently small steps, on which `theta = 1/2`. The constants depend on
-  `N`. Steps with `theta > 1/2` are first order in the resource.
+  the grid. Steps with `theta > 1/2` are first order in the resource.
 
 Admissibility policy and floating point. Externally supplied fields (initial
 states, and fields modified since the last committed step) must satisfy
@@ -614,20 +623,20 @@ const _PC_NAME = "StructurePreservingPredictorCorrector"
 
 function _validate_predictor_corrector_geometry(metrics::MeshMetrics)
     refuse(reason) = throw(ArgumentError(
-        "$_PC_NAME: $reason The verified configuration is the unit square, periodic in x, " *
-        "with a wall at y = 0 and an open boundary at y = 1, on a uniform N x N grid with N >= 3; " *
-        "other configurations are not verified."
+        "$_PC_NAME: $reason The verified configuration is an x-periodic rectangle [0, Lx] x [0, Ly] " *
+        "with a wall at y = 0 and an open boundary at y = Ly, on a uniform grid of square cells " *
+        "(Lx/Nx = Ly/Ny) with Nx, Ny >= 3; other configurations are not verified."
     ))
     (metrics.periodic_x && !metrics.periodic_y) || refuse("the grid must be periodic in x and bounded in y.")
-    N = metrics.Nx
-    (metrics.Ny == N && N >= 3) || refuse("the grid has $(metrics.Nx) x $(metrics.Ny) cells.")
+    Nx, Ny = metrics.Nx, metrics.Ny
+    (Nx >= 3 && Ny >= 3) || refuse("the grid has $Nx x $Ny cells.")
     tolerance = 64 * eps(Float64)
-    (abs(metrics.Lx - 1.0) <= tolerance && abs(metrics.Ly - 1.0) <= tolerance) ||
-        refuse("the domain is $(metrics.Lx) x $(metrics.Ly).")
-    h = 1.0 / N
-    uniform(spacings) = all(x -> abs(x - h) <= tolerance * h, spacings)
-    (uniform(metrics.dx_c) && uniform(metrics.dy_c) && uniform(metrics.dx_f) && uniform(metrics.dy_f)) ||
+    hx = metrics.Lx / Nx
+    hy = metrics.Ly / Ny
+    uniform(spacings, h) = all(x -> abs(x - h) <= tolerance * h, spacings)
+    (uniform(metrics.dx_c, hx) && uniform(metrics.dx_f, hx) && uniform(metrics.dy_c, hy) && uniform(metrics.dy_f, hy)) ||
         refuse("the grid spacing is not uniform.")
+    abs(hx - hy) <= tolerance * hx || refuse("the cells are not square ($hx x $hy).")
     return nothing
 end
 

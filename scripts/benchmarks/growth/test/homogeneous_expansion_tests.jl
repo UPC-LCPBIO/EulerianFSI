@@ -113,3 +113,61 @@ end
         Pe == 0.01 && @test result.stats["theta_min"] > 0.9
     end
 end
+
+@testset "Homogeneous expansion on x-periodic rectangles" begin
+    # On [0, Lx] x [0, Ly] the exact solution has V = g y and
+    # p = a (Ly^2 - y^2), with the resource and the logarithm of the unit
+    # square. A wider domain repeats the square, so its errors coincide with
+    # the square's to rounding. On a taller one the resource and the logarithm
+    # are again those of the square, and the velocity error, |g_h - g| y, scales
+    # with Ly.
+    p = GBH.homogeneous_expansion_parameters()
+    T, steps, h = 0.5, 32, 1 / 8
+    ref = GBH.homogeneous_expansion_reference(Da_g=p["Da_g"], Da_c=p["Da_c"], K_G=p["K_G"], K_C=p["K_C"],
+                                              c0=p["c0"], T=T)
+    Re, Ca = p["Re"], p["Ca"]
+    exact(t) = GBH.expansion_state(ref, t; Re=Re, Ca=Ca)
+    function expansion_errors(Lx, Ly)
+        Nx, Ny = round(Int, Lx / h), round(Int, Ly / h)
+        grid = generate_grid(Lx, Ly, Nx, Ny; stretch_x=:uniform, stretch_y=:uniform)
+        metrics = build_mesh_metrics(grid; periodic_x=true, periodic_y=false)
+        boundary = OpenChannelBoundaryData(outlet_pressure=0.0, phi_inflow=1.0,
+            sigma_inflow=(xx=(x, t) -> 1 / exact(t).d, yy=(x, t) -> exact(t).d, xy=0.0),
+            resource_inflow=(x, t) -> exact(t).c)
+        models = FSIModels(growth_source=SaturatingResourceGrowth(p["Da_g"], p["K_G"]),
+            resource_consumption=SaturatingResourceConsumption(p["Da_c"], p["K_C"]),
+            viscosity=ConstantViscosity(1 / Re), diffusivity=ConstantDiffusivity(1 / p["Pe"]),
+            elastic_stress=LinearInternalTensorStress(1 / Ca),
+            phase_field_method=PirozzoliUWCDIPhaseField(1 / h; delta_normal=p["delta_normal"]))
+        context = build_imex_context(metrics, models;
+                                     numerics=IMEXNumerics(scheme=StructurePreservingPredictorCorrector(boundary=boundary)))
+        work = allocate_imex_workspace(metrics)
+        g0 = exact(0.0).g
+        state = FSIState(zeros(Nx + 1, Ny), [g0 * y for x in grid.x_p, y in grid.y_v], ones(Nx, Ny),
+                         fill(p["c0"], Nx, Ny), ones(Nx, Ny), ones(Nx, Ny), zeros(Nx, Ny))
+        make_velocity_compatible!(state, context, work)
+        for n in 0:steps-1
+            integrate_step!(state, n * T / steps, T / steps, context, work)
+        end
+        e = exact(T)
+        cache = predictor_corrector_cache(work)
+        pressure = diagnostic_pressure(state, T, context, work)
+        return (phi = maximum(abs, state.phi .- 1),
+                c = maximum(abs, state.resource .- e.c),
+                U = maximum(abs, state.U),
+                V = maximum(abs, state.V .- [e.g * y for x in grid.x_p, y in grid.y_v]),
+                psi = max(maximum(abs, cache.psi_p .- e.psi_p), maximum(abs, cache.psi_q)),
+                p = maximum(abs, pressure .- [e.pressure_coefficient * (Ly^2 - y^2) for x in grid.x_p, y in grid.y_p]))
+    end
+    square, wide, tall = expansion_errors(1.0, 1.0), expansion_errors(2.0, 1.0), expansion_errors(1.0, 2.0)
+    @test square.phi == wide.phi == tall.phi == 0.0
+    @test max(square.U, wide.U, tall.U) <= 1e-13
+    @test square.c > 1e-7 && square.p > 1e-5                  # errors well above rounding
+    for f in (:c, :V, :psi, :p)
+        @test abs(getfield(wide, f) - getfield(square, f)) <= 1e-13
+    end
+    @test abs(tall.c - square.c) <= 1e-13 && abs(tall.psi - square.psi) <= 1e-13
+    @test 1.999 < tall.V / square.V < 2.001
+    # The pressure error of the taller domain is that of the square to within 1%.
+    @test 0.99 < tall.p / square.p < 1.01
+end

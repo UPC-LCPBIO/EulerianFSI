@@ -38,10 +38,12 @@ whose outlet entries are half volumes between the last cell centre and
   through [`open_channel_outlet_traction_load`](@ref).
 
 All geometric quantities are read from [`OpenChannelGeometry`](@ref), which
-is built from `MeshMetrics`. On the uniform `N x N` grid of the unit square,
-these operators are those of the structure-preserving predictor-corrector
-(`D`, `H`, `M`, `W` and the rows of `L` given in the scheme documentation);
-other channel geometries are representable but have not been verified.
+is built from `MeshMetrics`. On uniform grids of square cells (the
+configuration accepted by the structure-preserving predictor-corrector, of
+which the `N x N` grid of the unit square is a case), these operators are
+those of the scheme (`D`, `H`, `M`, `W` and the rows of `L` given in the
+scheme documentation); other channel geometries are representable but have
+not been verified with the scheme.
 Assembly is generic in the number type, so that the exact identities can be
 checked in rational arithmetic.
 """

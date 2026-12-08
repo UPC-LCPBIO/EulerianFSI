@@ -235,6 +235,8 @@ include(joinpath(@__DIR__, "structure_preserving_growth_tests.jl"))
 
 include(joinpath(@__DIR__, "classified_boundary_operator_tests.jl"))
 
+include(joinpath(@__DIR__, "predictor_corrector_rectangle_tests.jl"))
+
 include(joinpath(@__DIR__, "predictor_corrector_interface_tests.jl"))
 
 include(joinpath(@__DIR__, "benchmark_driver_tests.jl"))

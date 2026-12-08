@@ -241,15 +241,15 @@ not general convergence guarantees.
 ## `StructurePreservingPredictorCorrector`
 
 A linearly implicit predictor-corrector for isotropic growth driven by a
-resource. It applies to an x-periodic channel with:
+resource. It applies to an x-periodic channel `[0, Lx] × [0, Ly]` with:
 
 - a no-slip wall at `y = 0`;
-- an open boundary `Γ` at `y = 1`, on which the tangential velocity vanishes,
-  the pressure is prescribed and the normal velocity is free.
+- an open boundary `Γ` at `y = Ly`, on which the tangential velocity
+  vanishes, the pressure is prescribed and the normal velocity is free.
 
 The scheme owns its boundary data, and every keyword has an admissible
-default. In the example below, `metrics`, `state`, `N`, `t`, `dt` and the
-dimensionless groups are supplied by the user:
+default. In the example below, `metrics`, `state`, the cell width `h`, `t`,
+`dt` and the dimensionless groups are supplied by the user:
 
 ```julia
 boundary = OpenChannelBoundaryData(
@@ -258,7 +258,7 @@ boundary = OpenChannelBoundaryData(
     sigma_inflow=(xx=1.0, yy=1.0, xy=0.0),  # σ entering through Γ (SPD, det σ = 1)
     resource_inflow=1.0,                    # c entering through Γ
     resource_wall=Neumann(0.0),             # y = 0: zero diffusive flux or Dirichlet(c_D)
-    resource_outlet=Dirichlet(1.0),         # y = 1: the same choice, independent of c_in
+    resource_outlet=Dirichlet(1.0),         # y = Ly: the same choice, independent of c_in
     resource_source=0.0,                    # optional volume source S_c ≥ 0 (default 0)
 )
 models = FSIModels(
@@ -267,7 +267,7 @@ models = FSIModels(
     viscosity=HarmonicPhaseViscosity(1 / Re, Λ_μ / Re),
     diffusivity=HarmonicPhaseDiffusivity(1 / Pe, Λ_D / Pe),
     elastic_stress=LinearInternalTensorStress(1 / Ca),
-    phase_field_method=PirozzoliUWCDIPhaseField(N),  # α = N, i.e. α_h = 1/h
+    phase_field_method=PirozzoliUWCDIPhaseField(1 / h),  # α = α_h = 1/h
 )
 numerics = IMEXNumerics(scheme=StructurePreservingPredictorCorrector(boundary=boundary))
 context = build_imex_context(metrics, models; numerics=numerics)
@@ -323,8 +323,12 @@ The scheme accepts only the configuration covered by its analysis. Everything
 else is refused with an `ArgumentError`. The accepted configuration consists
 of:
 
-- **Geometry.** The unit square, periodic in `x`, on a uniform `N × N` grid
-  with `N ≥ 3`.
+- **Geometry.** An x-periodic rectangle `[0, Lx] × [0, Ly]` on a uniform
+  grid of square cells, `h = Lx/Nx = Ly/Ny`, with `Nx, Ny ≥ 3`. The unit
+  square with `N × N` cells is the case `Lx = Ly = 1`. Every stencil and
+  boundary row is then that of the unit square with the same `h`, and the
+  arguments below are cellwise or algebraic, independent of the number of
+  cells.
 - **Boundary conditions.** `open_channel_boundary_conditions(boundary)`.
 - **Closures.**
 
@@ -367,11 +371,11 @@ with exact linear solves, each under its own conditions.
 - **Fixed-grid second order in time, conditionally.** This order also covers
   the stress and the diagnostic pressure. It requires the regularity
   assumptions of the analysis and sufficiently small steps, on which
-  `θ = 1/2`. The constants depend on `N`.
+  `θ = 1/2`. The constants depend on the grid.
 
 The compression parameter `α ≥ 1` of `PirozzoliUWCDIPhaseField` is `α_h`:
 
-- `α = N` (`α_h = 1/h`) is the consistent choice.
+- `α = 1/h` (`N` on the `N × N` unit square) is the consistent choice.
 - The structural properties above hold for every `α ≥ 1`.
 - Interior consistency requires `1/α = O(h)`.
 
@@ -401,7 +405,12 @@ The tests check the following in Float64:
 - bounds and positivity, including stiff backflow into empty cells;
 - temporal convergence at `N = 3` against an RK4 reference converged to
   rounding. The observed error ratios under step halving are 4.000, for both
-  the state and the diagnostic pressure.
+  the state and the diagnostic pressure;
+- on rectangles: agreement to rounding (about `3·10⁻¹⁵`) of `[0, k] × [0, 1]`
+  with `k` copies of the unit square, and temporal ratios between 3.993 and
+  4.000 on `6 × 3`, `3 × 4` and `3 × 5` grids. The agreement is not bitwise,
+  because the factorizations of the larger systems order their operations
+  differently.
 
 ### Not established or not verified
 
@@ -420,7 +429,7 @@ The tests check the following in Float64:
 - **Repair of rejected steps.** It is not established whether a finite number
   of step reductions can always repair a rejected step.
 - **Other configurations.** The configuration gate refuses:
-  - rectangular, anisotropic or non-uniform grids;
+  - anisotropic or non-uniform grids;
   - other boundary configurations;
   - three dimensions.
 
@@ -496,11 +505,13 @@ Limitations:
   regime (unsteady, periodic or chaotic).
 - **Manufactured force.** The force is sampled pointwise at the velocity
   points, as for every body force of the scheme.
-- **Grid and boundaries.** Rectangular channels, closed or partially open
-  cavities, moving walls and inlets on other sides are outside the verified
-  configuration. Benchmarks that need them (a growing disk in a lid-driven
-  cavity, a channel obstructed by growth) are not provided. They require
-  boundary extensions whose analysis has not been carried out.
+- **Grid and boundaries.** x-periodic rectangles with square cells are
+  accepted. Closed or partially open cavities, moving walls and inlets or
+  pressure boundaries on other sides are outside the verified configuration.
+  The face-classified operators of `ClassifiedBoundaryOperators` assemble and
+  verify the algebra for them, but the scheme does not use them yet.
+  Benchmarks that need them (a growing disk in a lid-driven cavity, a channel
+  obstructed by growth) are not provided.
 
 ## Tests
 
