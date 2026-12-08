@@ -43,8 +43,9 @@ function semidiscrete_fsi_state(z::SemidiscreteState)
 end
 
 # Velocity layout and pressure operator of the scheme's operators: the open
-# channel (D H invertible) and the closed domains of the classified operators
-# (D H singular with the constants as kernel; mean-zero gauge).
+# channel and the partially open domains of the classified operators (D H
+# invertible), and the closed domains (D H singular with the constants as
+# kernel; mean-zero gauge).
 _reference_velocity_vector(ops::OpenChannelMACOperators, U, V) = open_channel_velocity_vector(ops, U, V)
 _reference_velocity_vector(ops::ClassifiedMACOperators, U, V) = classified_velocity_vector(ops, U, V)
 _reference_velocity_arrays!(U, V, ops::OpenChannelMACOperators, u) = open_channel_velocity_arrays!(U, V, ops, u)
@@ -98,8 +99,10 @@ caller (e.g. by comparing with `2 substeps`).
 On a closed domain (`ClosedDomainBoundaryData`) `D H` is singular and
 `(D H)^{-1}` is the solution operator in the gauge `<1, p>_W = 0`, applied
 to compatible data only: `D x` is compatible for every `x`, and `G = 0`
-under the required `NoGrowth`. The projection is then the `M`-orthogonal
-projection onto `ker D` (`H p` is `M`-orthogonal to `ker D`).
+under the required `NoGrowth`. On a partially open domain
+(`PartiallyOpenBoundaryData`) `D H` is invertible, as on the channel. In every
+case the projection is the `M`-orthogonal projection onto `ker D` (`H p` is
+`M`-orthogonal to `ker D`).
 """
 function semidiscrete_reference(context, z0::SemidiscreteState, t0::Real, T::Real; substeps::Integer)
     substeps >= 1 || throw(ArgumentError("substeps must be positive."))

@@ -47,5 +47,6 @@ include("ManufacturedForcing.jl")
 include("cases/TwistedExpansionCase.jl")
 include("cases/KolmogorovStripCase.jl")
 include("cases/LidDrivenCavityCase.jl")
+include("cases/OpenCavityCase.jl")
 
 end # module GrowthBenchmarks
