@@ -10,3 +10,4 @@ using .GrowthBenchmarks
 include(joinpath(@__DIR__, "infrastructure_tests.jl"))
 include(joinpath(@__DIR__, "homogeneous_expansion_tests.jl"))
 include(joinpath(@__DIR__, "twisted_expansion_tests.jl"))
+include(joinpath(@__DIR__, "kolmogorov_strip_tests.jl"))
