@@ -465,9 +465,10 @@ end
     # half cell in x (4 X / h), zero tangential velocity on the side.
     @test g.left[3] === :pressure && g.left[4] === :pressure
     @test row(1, 3, true) == (4 * (U[2, 3] - U[1, 3]) + (U[1, 4] - 2U[1, 3] + U[1, 2]) + 2 * (V[1, 4] - V[1, 3])) / h^2
-    # Normal row of the right pressure face U[6, 1] at the wall/open corner
-    # (bottom-right): the corner vertex has the half-distance differences of
-    # both sides, the quarter control area and the viscosity of one cell.
+    # Normal row of the right pressure face U[6, 1] at the inlet/open corner
+    # (bottom-right; the bottom face V[5, 1] is an inlet): the corner vertex has
+    # the half-distance differences of both sides, the quarter control area and
+    # the viscosity of one cell.
     @test g.right[1] === :pressure && g.bottom[5] === :inlet
     corner = (U[6, 1] - t(:bottom, 6)) / (h / 2) + (t(:right, 1) - V[5, 1]) / (h / 2)
     side = (U[6, 2] - U[6, 1]) / h + (t(:right, 2) - V[5, 2]) / (h / 2)
@@ -492,6 +493,35 @@ end
     @test g.left[1] === :inlet && g.left[2] === :inlet
     @test a[ops.yfree[1, 2]] == (2 * (V[1, 3] - 2V[1, 2] + V[1, 1]) + (V[2, 2] - 3V[1, 2] + 2t(:left, 2)) +
                                  (U[2, 2] - U[2, 1] - U[1, 2] + U[1, 1])) / h^2
+end
+
+@testset "Classified operators: open/wall domain corners" begin
+    # The pressure channel on the uniform 5 x 4 grid (h = 1/4, nu = 1): pressure
+    # faces on the left and right sides, moving walls at the bottom and top. The
+    # normal row of an open face at a domain corner carries the half-distance
+    # wall stencil of the velocity tangential to the wall, with the wall velocity
+    # at the corner; the trace of the open side vanishes at the corner.
+    h = _CQ(1, 4)
+    g = _cb_configuration("pressure channel"; h=h)
+    ops = build_classified_operators(g)
+    nu = ones(_CQ, 5, 4)
+    u, b, tau = _cb_free(ops), _cb_prescribed(ops), _cb_traces(ops)
+    U, V = _cb_full(ops, u, b)
+    a = build_classified_viscous_operator(ops, nu) * u .+ classified_viscous_affine_load(ops, nu, b, tau)
+    t(side, k) = tau[getfield(ops.trace_ranges, side)[k]]
+    @test g.left[1] === :pressure && g.bottom[1] === :wall && g.right[4] === :pressure && g.top[5] === :wall
+    @test t(:bottom, 1) != 0 && t(:top, 6) != 0 && t(:left, 1) == 0 && t(:right, 5) == 0
+    @test V[1, 1] == 0 && V[5, 5] == 0
+    # Bottom-left corner: the left pressure face U[1, 1].
+    @test a[ops.xfree[1, 1]] == (4 * (U[2, 1] - U[1, 1]) + (U[1, 2] - 3U[1, 1] + 2t(:bottom, 1)) +
+                                 2 * (V[1, 2] - V[1, 1])) / h^2
+    # Top-right corner: the right pressure face U[6, 4].
+    @test a[ops.xfree[6, 4]] == (-4 * (U[6, 4] - U[5, 4]) + (2t(:top, 6) - 3U[6, 4] + U[6, 3]) +
+                                 2 * (V[5, 4] - V[5, 5])) / h^2
+    # Corner vertices have a quarter control area, side vertices a half.
+    nvx = g.Nx + 1
+    @test ops.corner_weight[1] == h^2 / 4 && ops.corner_weight[nvx * (g.Ny + 1)] == h^2 / 4
+    @test ops.corner_weight[1 + nvx] == h^2 / 2
 end
 
 # ------------------------------------------------------------------------------
