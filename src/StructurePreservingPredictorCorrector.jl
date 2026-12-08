@@ -10,7 +10,8 @@ raw"""
                             sigma_inflow=(xx=1.0, yy=1.0, xy=0.0),
                             resource_inflow=0.0,
                             resource_wall=Neumann(0.0),
-                            resource_outlet=Neumann(0.0))
+                            resource_outlet=Neumann(0.0),
+                            resource_source=0.0)
 
 Boundary data of an x-periodic channel with a no-slip wall `Gamma_0` at the
 bottom and an open boundary `Gamma` at the top. On `Gamma` the tangential
@@ -31,7 +32,15 @@ velocity vanishes and the normal velocity is free.
   `Gamma_0` and on `Gamma`, either zero diffusive flux, `Neumann(0.0)`, or
   `Dirichlet(c_D)` with `c_D >= 0`. They are independent of `c_in`.
 
-Every datum is a number, a vector with one value per cell column, or a
+- `resource_source`: prescribed volume source `S_c >= 0` of the resource,
+  per unit volume, e.g. the source of a manufactured solution. It is a
+  number, a matrix of cell values, a callable `(x, y, t)` sampled at the cell
+  centres, or a callable `t -> matrix` returning the cell values (for
+  instance exact cell means) at time `t`. The default `0.0` adds nothing.
+  Negative or non-finite values are refused, never clipped. See "Resource
+  source" in `StructurePreservingPredictorCorrector`.
+
+Every other datum is a number, a vector with one value per cell column, or a
 callable `(x, t)` evaluated at the column centres `x_i` (with the origin of
 the domain at `x = 0`, as in `generate_grid`) and at the evaluation time.
 Static data are validated on construction; callable data are validated at
@@ -41,13 +50,14 @@ The boundary conditions consumed by the rest of the solver are derived from
 these data by [`open_channel_boundary_conditions`](@ref), which is the only
 configuration accepted by `StructurePreservingPredictorCorrector`.
 """
-struct OpenChannelBoundaryData{P,F,S,C,W,O}
+struct OpenChannelBoundaryData{P,F,S,C,W,O,R}
     outlet_pressure::P
     phi_inflow::F
     sigma_inflow::S
     resource_inflow::C
     resource_wall::W
     resource_outlet::O
+    resource_source::R
 
     function OpenChannelBoundaryData(;
         outlet_pressure = 0.0,
@@ -56,6 +66,7 @@ struct OpenChannelBoundaryData{P,F,S,C,W,O}
         resource_inflow = 0.0,
         resource_wall = Neumann(0.0),
         resource_outlet = Neumann(0.0),
+        resource_source = 0.0,
     )
         (hasproperty(sigma_inflow, :xx) && hasproperty(sigma_inflow, :yy) && hasproperty(sigma_inflow, :xy)) ||
             throw(ArgumentError("sigma_inflow must provide the components xx, yy and xy."))
@@ -72,6 +83,7 @@ struct OpenChannelBoundaryData{P,F,S,C,W,O}
         end
         _validate_resource_side(resource_wall, "resource_wall")
         _validate_resource_side(resource_outlet, "resource_outlet")
+        _validate_resource_source_form(resource_source)
 
         # Static data are checked once here; callable data at every evaluation.
         _is_static(phi_inflow) && _check_phi_inflow(_static_values(phi_inflow))
@@ -87,8 +99,8 @@ struct OpenChannelBoundaryData{P,F,S,C,W,O}
             end
         end
         return new{typeof(outlet_pressure),typeof(phi_inflow),typeof(sigma),typeof(resource_inflow),
-                   typeof(resource_wall),typeof(resource_outlet)}(
-            outlet_pressure, phi_inflow, sigma, resource_inflow, resource_wall, resource_outlet,
+                   typeof(resource_wall),typeof(resource_outlet),typeof(resource_source)}(
+            outlet_pressure, phi_inflow, sigma, resource_inflow, resource_wall, resource_outlet, resource_source,
         )
     end
 end
@@ -124,6 +136,55 @@ function _validate_resource_side(bc, name::AbstractString)
         throw(ArgumentError("$name must be Neumann(0.0) (zero diffusive flux) or Dirichlet(c_D)."))
     end
     return nothing
+end
+
+function _validate_resource_source_form(data)
+    if data isa Number || data isa AbstractMatrix
+        _check_resource_source(data isa Number ? [Float64(data)] : data, "on construction")
+    elseif !(applicable(data, 0.0, 0.0, 0.0) || applicable(data, 0.0))
+        throw(ArgumentError(
+            "resource_source must be a number, a matrix of cell values, a callable (x, y, t) or a callable t -> matrix."
+        ))
+    end
+    return nothing
+end
+
+function _check_resource_source(values, when::AbstractString)
+    all(v -> v isa Real && isfinite(v) && v >= 0, values) || throw(ArgumentError(
+        "resource_source must be finite and non-negative $when; it is not clipped."
+    ))
+    return values
+end
+
+"""
+Cell values of the resource source at time `t`, or `nothing` for the default
+zero source (which then adds nothing to the resource load).
+"""
+function _evaluate_resource_source(data, metrics::MeshMetrics, t::Float64)
+    data isa Number && iszero(data) && return nothing
+    Nx, Ny = metrics.Nx, metrics.Ny
+    values = if data isa Number
+        fill(Float64(data), Nx, Ny)
+    elseif data isa AbstractMatrix
+        size(data) == (Nx, Ny) || throw(DimensionMismatch("resource_source must have size ($Nx, $Ny)."))
+        Float64.(data)
+    elseif applicable(data, 0.0, 0.0, 0.0)
+        x = _column_centres(metrics)
+        y = zeros(Float64, Ny)
+        bottom = 0.0
+        for j in 1:Ny
+            y[j] = bottom + 0.5 * metrics.dy_c[j]
+            bottom += metrics.dy_c[j]
+        end
+        [Float64(data(x[i], y[j], t)) for i in 1:Nx, j in 1:Ny]
+    else
+        result = data(t)
+        size(result) == (Nx, Ny) || throw(DimensionMismatch(
+            "resource_source(t) must return a matrix of size ($Nx, $Ny)."
+        ))
+        Float64.(result)
+    end
+    return _check_resource_source(values, "at t = $t")
 end
 
 function _check_phi_inflow(values)
@@ -220,6 +281,7 @@ function _open_channel_samples(boundary::OpenChannelBoundaryData, metrics::MeshM
         resource_inflow = c_in,
         resource_wall = wall,
         resource_outlet = outlet,
+        resource_source = _evaluate_resource_source(boundary.resource_source, metrics, t),
     )
 end
 
@@ -343,6 +405,32 @@ values, and the diffusive resource data only through `s`. All linear systems
 are solved with sparse direct factorizations; `LinearSolverOptions` and the
 projection settings of `IMEXNumerics` are not used.
 
+Resource source. A prescribed volume source `S_c >= 0`
+(`boundary.resource_source`, zero by default) adds the mass rate `W S_c(t)`
+to the affine resource load, `s(t) = s_data(t) + W S_c(t)`, and is evaluated
+with `s`: at `t^n` in the predictor and in the explicit part of the
+corrector, at `t^{n+1}` in its implicit part.
+
+- Non-negativity. The predictor solves `(I - dt A^n) m~ = m^n + dt s^n` and
+  the corrector `(I - dt theta A~) m^{n+1} = (I + dt (1 - theta) A^n) m^n +
+  dt ((1 - theta) s^n + theta s~)`. `I - b A` is an M-matrix with a
+  non-negative inverse for every `b >= 0`, and `I + dt (1 - theta) A^n` is
+  entrywise non-negative by the choice of `theta`. With `S_c >= 0` the loads
+  remain non-negative, so the non-negativity argument above holds unchanged.
+  A signed source would break it and is refused.
+- Balance. The source enters the resource balance with the weights of the
+  step, `<c^{n+1}> - <c^n> = dt sum_j w_j (<S_j> - <d_j y_j> - Bnd(Phi_j))`,
+  and is reported in the ledger of `PredictorCorrectorStepReport`.
+- Accuracy. The source is an affine load of the same form, and sampled at the
+  same stage times, as the time-dependent boundary data already in `s`; for
+  `S_c` twice continuously differentiable in time the fixed-grid argument for
+  those data carries over with the source added to the load. This extension
+  is checked numerically against a semi-discrete reference; it is not a
+  separately written proof.
+
+With the default zero source no term is added and the results are bitwise
+those without a source.
+
 Elastic state. The logarithm `Psi`, held in the workspace, is the
 authoritative elastic state; `state.sigma_*` are written as `exp(Psi)` at
 each accepted step and are an output. `Psi` is reconstructed from
@@ -454,8 +542,9 @@ With `<y> = sum_K |K| y_K`, `Bnd(.)` the integrated outward flux through
   with the UWCDI fluxes `F_j`;
 - `complement_balance_defect`: the same for `1 - phi` with the fluxes `u_j - F_j`;
 - `mixture_balance_defect`: the largest `|Bnd(u) - <G>|` over `u^n`, `u~`, `u^{n+1}`;
-- `resource_balance_defect`: `<c^{n+1}> - <c^n> + dt sum_j w_j (<d_j y_j> + Bnd(Phi_j(y_j)))`
-  with `(w_0, w_1) = (1 - theta, theta)` and `(y_0, y_1) = (c^n, c^{n+1})`;
+- `resource_balance_defect`: `<c^{n+1}> - <c^n> + dt sum_j w_j (<d_j y_j> + Bnd(Phi_j(y_j)) - <S_j>)`
+  with `(w_0, w_1) = (1 - theta, theta)`, `(y_0, y_1) = (c^n, c^{n+1})` and the
+  resource source `S_j` at `t^n`, `t^{n+1}` (zero by default);
 - `maximum_log_tensor_norm`: `r_max = max_K |Psi_K|`, `|Psi| = sqrt(p^2 + q^2)`, at `t^{n+1}`;
 - `minimum_sigma_eigenvalue`, `maximum_abs_sigma_determinant_error`,
   `non_spd_cells`: diagnostics of the stored Float64 components of
@@ -482,8 +571,8 @@ rounding level. No stage multiplier is reported.
   `resource_diffusive_outlet`: the outward resource transfers through `Gamma`
   (advective), `Gamma_0` (diffusive) and `Gamma` (diffusive), each
   `(Phi_0(c^n), Phi_1(c^{n+1}))` with the fluxes frozen at evaluation `j`;
-- `resource_source`: `(<S_0>, <S_1>)`, the integrated volume sources of the
-  resource load (zero unless a source is prescribed).
+- `resource_source`: `(<S_0>, <S_1>)`, the integrated volume sources at
+  `t^n` and `t^{n+1}` (zero unless `boundary.resource_source` is prescribed).
 
 With `<y> = sum_K |K| y_K`, the balances read
 `<phi^{n+1}> - <phi^n> = dt/2 sum_j (phase_production_j - phase_outflow_j)`,
@@ -720,6 +809,11 @@ function _pc_freeze(phi, psi_p, psi_q, resource, U, V, t::Float64, context::IMEX
         top_dirichlet=samples.resource_outlet,
         consumption_atol=_pc_consumption_allowance(models.resource_consumption, resource, metrics),
     )
+    source_integral = 0.0
+    if samples.resource_source !== nothing
+        s = s .+ ops.cell_volume .* vec(samples.resource_source)
+        source_integral = _cell_integral(samples.resource_source, metrics)
+    end
 
     nu = zeros(Float64, Nx, Ny)
     viscosity_field!(nu, models.viscosity, phi, metrics)
@@ -740,6 +834,7 @@ function _pc_freeze(phi, psi_p, psi_q, resource, U, V, t::Float64, context::IMEX
         consumption = consumption,
         A = A,
         s = s,
+        source_integral = source_integral,
         nu = nu,
         L = L,
         u = u,
@@ -1098,7 +1193,7 @@ function _integrate_step_predictor_corrector!(
     resource_defect = _cell_integral(c_1, metrics) - _cell_integral(c_n, metrics) + dt * (
         explicit_weight * (_cell_integral(Fn.consumption .* c_n, metrics) + _pc_resource_boundary_outflow(Fn, V_n, c_n, metrics)) +
         theta * (_cell_integral(Ft.consumption .* c_1, metrics) + _pc_resource_boundary_outflow(Ft, V_t, c_1, metrics))
-    )
+    ) - dt * (explicit_weight * Fn.source_integral + theta * Ft.source_integral)
     sigma_diagnostics = structure_tensor_diagnostics(sigma_xx, sigma_yy, sigma_xy)
     transfers_n = _pc_resource_boundary_transfers(Fn, V_n, c_n, metrics)
     transfers_1 = _pc_resource_boundary_transfers(Ft, V_t, c_1, metrics)
@@ -1115,7 +1210,7 @@ function _integrate_step_predictor_corrector!(
         resource_advective_outflow = (transfers_n.advective, transfers_1.advective),
         resource_diffusive_wall = (transfers_n.wall, transfers_1.wall),
         resource_diffusive_outlet = (transfers_n.outlet, transfers_1.outlet),
-        resource_source = (0.0, 0.0),
+        resource_source = (Fn.source_integral, Ft.source_integral),
     )
     report = PredictorCorrectorStepReport(
         cfl_n,

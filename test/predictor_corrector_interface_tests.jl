@@ -7,7 +7,7 @@ using EulerianFSI.LogStructureTensor
 # the step report, the semi-discrete tendencies and the transfer of the
 # workspace cache used for checkpoints.
 
-function _interface_fixture(N; diffusivity=0.06, dt_scale=1.0)
+function _interface_fixture(N; diffusivity=0.06, dt_scale=1.0, source=0.0, consumption=0.7, c_scale=1.0)
     grid = generate_grid(1.0, 1.0, N, N; stretch_x=:uniform, stretch_y=:uniform)
     metrics = build_mesh_metrics(grid; periodic_x=true, periodic_y=false)
     sigma_in = sigma_from_psi(0.04, -0.03)
@@ -18,10 +18,11 @@ function _interface_fixture(N; diffusivity=0.06, dt_scale=1.0)
         resource_wall=Dirichlet(0.3),
         resource_outlet=Dirichlet((x, t) -> 0.6 + 0.1 * t),
         outlet_pressure=(x, t) -> 0.05 * sin(2pi * x) + 0.4 * t,
+        resource_source=source,
     )
     models = FSIModels(
         growth_source=SaturatingResourceGrowth(1.0, 1.0),
-        resource_consumption=SaturatingResourceConsumption(0.7, 1.0),
+        resource_consumption=SaturatingResourceConsumption(consumption, 1.0),
         viscosity=HarmonicPhaseViscosity(0.04, 0.08),
         diffusivity=HarmonicPhaseDiffusivity(diffusivity, 0.5 * diffusivity),
         elastic_stress=LinearInternalTensorStress(1.0),
@@ -31,7 +32,7 @@ function _interface_fixture(N; diffusivity=0.06, dt_scale=1.0)
     context = build_imex_context(metrics, models; numerics=numerics)
     work = allocate_imex_workspace(metrics)
     phi = [0.5 * (1 + tanh((0.3 - hypot(x - 0.5, y - 0.2)) / 0.08)) for x in grid.x_p, y in grid.y_p]
-    c = [0.5 + 0.3 * cos(2pi * x) * y for x in grid.x_p, y in grid.y_p]
+    c = [c_scale * (0.5 + 0.3 * cos(2pi * x) * y) for x in grid.x_p, y in grid.y_p]
     p = [0.05 * sin(2pi * x) * y for x in grid.x_p, y in grid.y_p]
     q = [0.04 * cos(2pi * y) for x in grid.x_p, y in grid.y_p]
     sxx, syy, sxy = zeros(N, N), zeros(N, N), zeros(N, N)
@@ -170,4 +171,76 @@ end
     # Restoring an empty cache resets the workspace.
     restore_predictor_corrector_cache!(work, untouched)
     @test !predictor_corrector_cache(work).psi_valid
+end
+
+@testset "Predictor-corrector: non-negative resource source" begin
+    N = 8
+    # The zero source adds nothing: omitted, zero and an explicit zero matrix
+    # give bitwise identical steps.
+    finals = map((0.0, zeros(N, N), (x, y, t) -> 0.0)) do source
+        metrics, context, work, state = _interface_fixture(N; source=source)
+        reports = [integrate_step!(state, 0.01 * (k - 1), 0.01, context, work) for k in 1:3]
+        @test all(r.ledger.resource_source == (0.0, 0.0) for r in reports)
+        state
+    end
+    for name in fieldnames(FSIState)
+        @test isequal(getfield(finals[1], name), getfield(finals[2], name))
+        @test isequal(getfield(finals[1], name), getfield(finals[3], name))
+    end
+
+    # The source is evaluated at t^n and t^{n+1} and enters the balance with
+    # the weights of the step, in the non-stiff and the stiff regime.
+    source(x, y, t) = 0.3 + 0.2 * sin(2pi * x) * y + 0.5 * t
+    for (diffusivity, stiff) in ((0.06, false), (5.0, true))
+        metrics, context, work, state = _interface_fixture(N; diffusivity=diffusivity, source=source)
+        reference = deepcopy(state)
+        _, context0, work0, _ = _interface_fixture(N; diffusivity=diffusivity)
+        t = 0.2
+        report = integrate_step!(state, t, 0.01, context, work)
+        report0 = integrate_step!(reference, t, 0.01, context0, work0)
+        @test (report.theta > 0.5) == stiff
+        L = report.ledger
+        cell = 1 / N^2
+        exact(tk) = sum(source((i - 0.5) / N, (j - 0.5) / N, tk) * cell for i in 1:N, j in 1:N)
+        @test L.resource_source[1] ≈ exact(t) rtol=1e-14
+        @test L.resource_source[2] ≈ exact(t + 0.01) rtol=1e-14
+        @test abs(report.resource_balance_defect) <= 1e-14
+        w = L.weights
+        change = L.resource_integral[2] - L.resource_integral[1]
+        flux = sum(w[j] * (L.resource_source[j] - L.consumption[j] - L.resource_advective_outflow[j] -
+                           L.resource_diffusive_wall[j] - L.resource_diffusive_outlet[j]) for j in 1:2)
+        @test abs(change - L.dt * flux) <= 1e-14
+        # A non-negative source only adds resource.
+        @test L.resource_integral[2] > report0.ledger.resource_integral[2]
+    end
+
+    # A callable t -> matrix supplies cell values (e.g. exact cell means); it
+    # is called at the stage times of the step.
+    times = Float64[]
+    cells(t) = (push!(times, t); fill(0.4, N, N))
+    metrics, context, work, state = _interface_fixture(N; source=cells)
+    integrate_step!(state, 0.3, 0.05, context, work)
+    @test sort(unique(times)) == [0.3, 0.35]
+
+    # Positivity under a stiff weight with strong consumption and a small resource.
+    metrics, context, work, state = _interface_fixture(N; diffusivity=5.0, consumption=40.0, c_scale=1e-3,
+                                                     source=(x, y, t) -> 1e-3 * (1 + sin(2pi * x)))
+    for k in 1:5
+        report = integrate_step!(state, 0.01 * (k - 1), 0.01, context, work)
+        @test report.theta > 0.5
+        @test report.minimum_resource >= 0 && report.minimum_provisional_resource >= 0
+        @test abs(report.resource_balance_defect) <= 1e-15
+    end
+
+    # Negative, non-finite or misshaped sources are refused, never clipped;
+    # a refused evaluation leaves the state unchanged.
+    @test_throws ArgumentError OpenChannelBoundaryData(resource_source=-0.1)
+    @test_throws ArgumentError OpenChannelBoundaryData(resource_source=fill(NaN, 2, 2))
+    @test_throws ArgumentError OpenChannelBoundaryData(resource_source="1")
+    metrics, context, work, state = _interface_fixture(N; source=(x, y, t) -> t > 0.005 ? -1e-3 : 0.1)
+    before = deepcopy(state)
+    @test_throws ArgumentError integrate_step!(state, 0.0, 0.01, context, work)
+    @test all(isequal(getfield(before, f), getfield(state, f)) for f in fieldnames(FSIState))
+    metrics, context, work, state = _interface_fixture(N; source=ones(N - 1, N))
+    @test_throws DimensionMismatch integrate_step!(state, 0.0, 0.01, context, work)
 end
