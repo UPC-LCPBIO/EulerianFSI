@@ -1438,7 +1438,8 @@ end
     end
     T = 0.008
     function rk4(substeps)
-        z = vcat(vec(phi0), vec(p0), vec(q0), W .* vec(c0), v0)
+        # Local, so that a second integration does not overwrite the reference.
+        local z = vcat(vec(phi0), vec(p0), vec(q0), W .* vec(c0), v0)
         k = T / substeps
         for l in 0:substeps-1
             t = l * k
@@ -1493,5 +1494,5 @@ end
     @test state_errors[3] > 1e3 * eps()                  # well above rounding
     # The reference is converged far below the smallest error measured, so
     # refining it does not change the errors or the ratios.
-    @test reference_change <= 1e-3 * state_errors[3]
+    @test 0 < reference_change <= 1e-3 * state_errors[3]
 end
