@@ -187,7 +187,6 @@ end
     p = GBT.twisted_expansion_parameters()
     p["T"] = 0.5
     tw = GBT.twisted_reference(p)
-    # The graded phase needs the resource source of the scheme.
     sim0, init = GBT.build_twisted_expansion(p, tw; N=8, steps=16)
     @test init.constraint_linf <= 1e-13 && init.projection_change_max <= 1e-12   # exact face means are compatible
     z0 = GBT.semidiscrete_state(sim0)
@@ -215,4 +214,32 @@ end
     GBT.run_fixed_steps!(sim, p["T"])
     e = GBT.twisted_expansion_errors(sim, tw, p)
     @test all(isfinite, values(e)) && e.phi == 0.0
+end
+
+@testset "Graded-phase twisted expansion runs" begin
+    p = GBT.twisted_expansion_parameters()
+    p["phase"] = "graded"
+    p["T"] = 0.1
+    tw = GBT.twisted_reference(p)
+    @test tw.variant === :graded_phase
+    for (Pe, stiff) in ((10.0, false), (1e-3, true))
+        p["Pe"] = Pe
+        sim, init = GBT.build_twisted_expansion(p, tw; N=8, steps=8)
+        @test init.constraint_linf <= 1e-13 && init.projection_change_max <= 1e-12
+        source = sim.context.numerics.scheme.boundary.resource_source
+        rows = []
+        status, _ = GBT.advance!(sim, p["T"]; on_step=(s, r, dt) -> push!(rows, r))
+        @test status === :completed
+        @test all(r.theta > 0.5 for r in rows) == stiff
+        @test all(r.minimum_resource >= 0 && r.minimum_provisional_resource >= 0 for r in rows)
+        @test all(abs(r.resource_balance_defect) <= 1e-12 for r in rows)
+        # The injection equals the exact cell means at the stage times.
+        @test source.evaluations == 9                                   # cached across steps
+        means = GBT.cell_averages((x, y) -> GBT.twist_resource_source(tw, [x, y], p["T"]), sim.grid;
+                                  n=p["source_quadrature_points"], subdivisions=p["source_quadrature_subdivisions"])
+        @test rows[end].ledger.resource_source[2] ≈ sum(means) / 64 rtol=1e-14
+        @test sim.ledger["resource_source"] > 0
+        # The nutrient stays at c = 1 up to the discretization error.
+        @test maximum(abs, sim.state.resource .- 1) <= 1e-4
+    end
 end

@@ -1,7 +1,7 @@
 # Growth with a localized material twist (manufactured solution).
 #
 #   julia --project=scripts/benchmarks/growth scripts/benchmarks/growth/run_twisted_expansion.jl \
-#         [--phase=uniform|graded] [--study=smoke|time] [--name=value ...]
+#         [--phase=uniform|graded] [--study=smoke|time|stiff] [--name=value ...]
 #
 # from the repository root. Every run writes a manifest and a table of errors
 # and step statistics under `output_directory/phase-study`. The studies are

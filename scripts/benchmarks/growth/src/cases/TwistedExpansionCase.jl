@@ -22,6 +22,8 @@ function twisted_expansion_parameters()
         "cfl_max" => 1.0,
         "quadrature_points" => 8,
         "quadrature_subdivisions" => 2,
+        "source_quadrature_points" => 4,
+        "source_quadrature_subdivisions" => 2,
         "reference_substeps" => 4096,
         "output_directory" => "outputs/benchmarks/growth/twisted_expansion",
     ])
@@ -33,7 +35,10 @@ Defaults of each study (applied before the command-line overrides):
 - `smoke`: `N = 16, 32` to `T = 0.05` with 16 steps; errors against the
   exact solution;
 - `time`: `N = 16`, `T = 1`, 64 to 512 steps (theta = 1/2 for the default
-  parameters); errors against the semi-discrete reference on the same grid.
+  parameters); errors against the semi-discrete reference on the same grid
+  (2048 reference substeps, checked against 1024);
+- `stiff`: `Pe = 1e-3` (theta close to 1), `N = 16` to `T = 0.05` with 16
+  steps: positivity and the resource balance with the source, no order.
 
 Spatial refinement (`N >= 32` to `T = 1`) is not a default study; it is run
 only with explicit `--grids` and `--step_counts`.
@@ -44,8 +49,11 @@ function twisted_expansion_study!(p::CaseParameters, study::AbstractString)
         p["T"] = 0.05; p["grids"] = [16.0, 32.0]; p["step_counts"] = [16.0]
     elseif study == "time"
         p["T"] = 1.0; p["grids"] = [16.0]; p["step_counts"] = [64.0, 128.0, 256.0, 512.0]
+        p["reference_substeps"] = 2048
+    elseif study == "stiff"
+        p["T"] = 0.05; p["Pe"] = 1e-3; p["grids"] = [16.0]; p["step_counts"] = [16.0]
     else
-        throw(ArgumentError("Unknown study $study; use smoke or time."))
+        throw(ArgumentError("Unknown study $study; use smoke, time or stiff."))
     end
     return p
 end
@@ -64,8 +72,37 @@ function twisted_reference(p::CaseParameters)
     throw(ArgumentError("phase must be uniform or graded."))
 end
 
-function _graded_source_supported()
-    return :resource_source in fieldnames(OpenChannelBoundaryData)
+"""
+Exact cell means of a source `f(x, y, t)` at the stage times requested by the
+scheme (a callable `t -> matrix`), cached for the last `capacity` times since
+consecutive steps share a stage time.
+"""
+mutable struct CellMeanSource{F,G}
+    f::F
+    grid::G
+    n::Int
+    subdivisions::Int
+    capacity::Int
+    times::Vector{Float64}
+    values::Vector{Matrix{Float64}}
+    evaluations::Int
+end
+
+CellMeanSource(f, grid; n::Integer, subdivisions::Integer, capacity::Integer=4) =
+    CellMeanSource(f, grid, Int(n), Int(subdivisions), Int(capacity), Float64[], Matrix{Float64}[], 0)
+
+function (source::CellMeanSource)(t::Real)
+    k = findfirst(==(Float64(t)), source.times)
+    k === nothing || return source.values[k]
+    values = cell_averages((x, y) -> source.f(x, y, t), source.grid; n=source.n, subdivisions=source.subdivisions)
+    source.evaluations += 1
+    push!(source.times, Float64(t))
+    push!(source.values, values)
+    if length(source.times) > source.capacity
+        popfirst!(source.times)
+        popfirst!(source.values)
+    end
+    return values
 end
 
 """
@@ -84,15 +121,13 @@ The twisted expansion on an `N x N` grid with `steps` equal steps over
   the exact face means of the velocity at `t = 0`, projected to the
   compatible space (the projection size is reported).
 
-The graded phase also needs the manufactured nutrient source
-`S_c = C(phi, 1) + G(phi, 1)`; it is refused unless the scheme provides the
-nonnegative resource source.
+The graded phase also prescribes the manufactured nutrient source
+`S_c = C(phi_ref, 1) + G(phi_ref, 1)` of the exact indicator (not of the
+computed one), as exact cell means (`source_quadrature_points`,
+`source_quadrature_subdivisions`) through the resource source of the scheme.
 """
 function build_twisted_expansion(p::CaseParameters, tw::TwistedExpansion; N::Integer, steps::Integer)
     graded = tw.variant === :graded_phase
-    graded && !_graded_source_supported() && throw(ArgumentError(
-        "The graded-phase twisted expansion needs the resource source of OpenChannelBoundaryData."
-    ))
     grid = generate_grid(1.0, 1.0, N, N; stretch_x=:uniform, stretch_y=:uniform)
     n, m = p["quadrature_points"], p["quadrature_subdivisions"]
     top(x, t) = twist_fields(tw, [x, 1.0], t)
@@ -100,7 +135,8 @@ function build_twisted_expansion(p::CaseParameters, tw::TwistedExpansion; N::Int
     boundary_kwargs = (outlet_pressure=0.0, phi_inflow=(x, t) -> top(x, t).phi, sigma_inflow=sigma_in,
                        resource_inflow=(x, t) -> top(x, t).c)
     if graded
-        source = (x, y, t) -> twist_resource_source(tw, [x, y], t)
+        source = CellMeanSource((x, y, t) -> twist_resource_source(tw, [x, y], t), grid;
+                                n=p["source_quadrature_points"], subdivisions=p["source_quadrature_subdivisions"])
         boundary_kwargs = merge(boundary_kwargs, (resource_source=source,))
     end
     boundary = OpenChannelBoundaryData(; boundary_kwargs...)
