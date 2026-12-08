@@ -25,6 +25,7 @@ using EulerianFSI
 using EulerianFSI.OpenChannelOperators
 using EulerianFSI.LogStructureTensor
 using EulerianFSI.StructureTensor: structure_tensor_diagnostics
+using EulerianFSI.GrowthModels: growth_source!, growth_source_derivatives!
 
 include("Provenance.jl")
 include("Parameters.jl")
@@ -34,5 +35,8 @@ include("Diagnostics.jl")
 include("Output.jl")
 include("Runner.jl")
 include("Checkpoint.jl")
+include("SemidiscreteReference.jl")
+include("references/HomogeneousExpansion.jl")
+include("cases/HomogeneousExpansionCase.jl")
 
 end # module GrowthBenchmarks
