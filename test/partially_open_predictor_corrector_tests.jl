@@ -776,18 +776,23 @@ end
 # an opening face, or of the branch of the Koren limiter at a face) keeps the
 # order when there are finitely many, but its defect depends on where it
 # falls within its step, and the observed ratios then fluctuate. For clean
-# ratios the fixture has none: the initial velocity has a clear outflow
-# through the aperture, and the log tensor has slopes large enough for the
-# kinematic source not to move any face to another limiter branch; no face
+# ratios the default fixture has none: the initial velocity has a clear
+# outflow through the aperture, and the log tensor has slopes large enough for
+# the kinematic source not to move any face to another limiter branch; no face
 # velocity changes sign and no branch changes along every computed trajectory.
-function _po_order_study(N; T=0.02, counts=(8, 16, 32))
+# The switching fixture (fixture=:switching) has smaller slopes and a faster
+# lid: face velocities change sign and the limiter changes branch along its
+# trajectories, and it is kept as supplementary evidence of convergence with
+# finitely many branch transitions.
+function _po_order_study(N; T=0.02, counts=(8, 16, 32), fixture=:smooth, substeps=512)
+    fixture in (:smooth, :switching) || throw(ArgumentError("fixture must be :smooth or :switching"))
     m = N * N
     h = 1 / N
     grid, metrics = _po_metrics(1.0, 1.0, N, N)
     boundary = PartiallyOpenBoundaryData(
         bottom_opening=BoundaryOpening((0.25, 0.75); pressure=(x, t) -> 0.05 * sin(2pi * x) + 0.4 * t,
                                        phi_inflow=0.25, sigma_inflow=_po_sigma(0.04, -0.03), resource_inflow=0.8),
-        top_velocity=(x, t) -> 8 * x^2 * (1 - x)^2 * (0.5 + sin(5t)),
+        top_velocity=(x, t) -> (fixture === :smooth ? 8 : 16) * x^2 * (1 - x)^2 * (0.5 + sin(5t)),
         resource_top=Dirichlet((x, t) -> 0.6 + 0.1 * t),
     )
     models = FSIModels(growth_source=SaturatingResourceGrowth(1.0, 1.0),
@@ -802,10 +807,17 @@ function _po_order_study(N; T=0.02, counts=(8, 16, 32))
     P = I - B * Matrix(ops.D)
     lift_defect = max(maximum(abs, Matrix(ops.D) * B - I), maximum(abs, P * Matrix(ops.H)))
     s = 3 / N
-    phi0 = [0.32 + 0.03s * (i - 1) + 0.04s * (j - 1) for i in 1:N, j in 1:N]
-    p0 = [0.09 + 0.13s * (i - 1) - 0.08s * (j - 1) for i in 1:N, j in 1:N]
-    q0 = [-0.06 + 0.07s * (j - 1) + 0.12s * (i - 1) for i in 1:N, j in 1:N]
-    c0 = [0.5 + 0.11s * (i - 1) + 0.045s * (j - 1) for i in 1:N, j in 1:N]
+    if fixture === :smooth
+        phi0 = [0.32 + 0.03s * (i - 1) + 0.04s * (j - 1) for i in 1:N, j in 1:N]
+        p0 = [0.09 + 0.13s * (i - 1) - 0.08s * (j - 1) for i in 1:N, j in 1:N]
+        q0 = [-0.06 + 0.07s * (j - 1) + 0.12s * (i - 1) for i in 1:N, j in 1:N]
+        c0 = [0.5 + 0.11s * (i - 1) + 0.045s * (j - 1) for i in 1:N, j in 1:N]
+    else
+        phi0 = [0.32 + 0.03 * (i - 1) + 0.04 * (j - 1) for i in 1:N, j in 1:N]
+        p0 = [0.09 + 0.013 * (i - 1) - 0.008 * (j - 1) for i in 1:N, j in 1:N]
+        q0 = [-0.06 + 0.007 * (j - 1) + 0.006 * (i - 1) for i in 1:N, j in 1:N]
+        c0 = [0.5 + 0.11 * (i - 1) + 0.045 * (j - 1) for i in 1:N, j in 1:N]
+    end
     sxx, syy, sxy = zeros(N, N), zeros(N, N), zeros(N, N)
     sigma_from_psi!(sxx, syy, sxy, p0, q0)
     template = FSIState(zeros(N + 1, N), zeros(N, N + 1), phi0, c0, sxx, syy, sxy)
@@ -841,8 +853,8 @@ function _po_order_study(N; T=0.02, counts=(8, 16, 32))
         end
         return z
     end
-    z = rk4(512)
-    reference_change = maximum(abs, (rk4(256) .- z) .* vcat(ones(3m), 1 ./ W, ones(length(v0))))
+    z = rk4(substeps)
+    reference_change = maximum(abs, (rk4(substeps ÷ 2) .- z) .* vcat(ones(3m), 1 ./ W, ones(length(v0))))
     phi_r = reshape(z[1:m], N, N)
     p_r = reshape(z[m+1:2m], N, N)
     q_r = reshape(z[2m+1:3m], N, N)
@@ -854,7 +866,9 @@ function _po_order_study(N; T=0.02, counts=(8, 16, 32))
     pressure_r = _PO._pc_diagnostic_pressure(phi_r, p_r, q_r, c_r, U_r, V_r, T, context)
 
     state_errors, pressure_errors, thetas, constraints = Float64[], Float64[], Float64[], Float64[]
+    components = NTuple{7,Float64}[]
     smooth = Bool[]
+    transitions = (signs = 0, branches = 0)
     for n in counts
         work = allocate_imex_workspace(metrics)
         U, V = arrays(u0)
@@ -869,19 +883,27 @@ function _po_order_study(N; T=0.02, counts=(8, 16, 32))
             push!(smooth, all(<(0), state.V[open_faces, 1]) && sign.(vcat(vec(state.U), vec(state.V))) == signs &&
                           _po_koren_branches(pc.psi_p, state.U, state.V) == branches[1] &&
                           _po_koren_branches(pc.psi_q, state.U, state.V) == branches[2])
+            if n == maximum(counts)
+                # Face-steps on another sign or limiter branch than initially.
+                transitions = (signs = transitions.signs + count(sign.(vcat(vec(state.U), vec(state.V))) .!= signs),
+                               branches = transitions.branches +
+                                          count(_po_koren_branches(pc.psi_p, state.U, state.V) .!= branches[1]) +
+                                          count(_po_koren_branches(pc.psi_q, state.U, state.V) .!= branches[2]))
+            end
         end
         stress = _PO._pc_cell_stress(state.phi, pc.psi_p, pc.psi_q, growth(state.phi, state.resource),
                                      nu_r, models.elastic_stress)
-        push!(state_errors, maximum((
-            maximum(abs, state.U .- U_r), maximum(abs, state.V .- V_r),
-            maximum(abs, state.phi .- phi_r), maximum(abs, state.resource .- c_r),
-            maximum(abs, pc.psi_p .- p_r), maximum(abs, pc.psi_q .- q_r),
-            maximum(maximum(abs, a .- b) for (a, b) in zip(stress, T_r)),
-        )))
+        e = (maximum(abs, state.U .- U_r), maximum(abs, state.V .- V_r),
+             maximum(abs, state.phi .- phi_r), maximum(abs, state.resource .- c_r),
+             maximum(abs, pc.psi_p .- p_r), maximum(abs, pc.psi_q .- q_r),
+             maximum(maximum(abs, a .- b) for (a, b) in zip(stress, T_r)))
+        push!(components, e)
+        push!(state_errors, maximum(e))
         push!(pressure_errors, maximum(abs, diagnostic_pressure(state, T, context, work) .- pressure_r))
     end
-    return (state=state_errors, pressure=pressure_errors, reference_change=reference_change, thetas=thetas,
-            constraints=constraints, lift_defect=lift_defect, smooth=all(smooth) && all(<(0), V_r[open_faces, 1]))
+    return (state=state_errors, pressure=pressure_errors, components=components, reference_change=reference_change,
+            thetas=thetas, constraints=constraints, lift_defect=lift_defect, transitions=transitions,
+            smooth=all(smooth) && all(<(0), V_r[open_faces, 1]))
 end
 
 @testset "Partially open domains: second order in time with growth, a lid and an aperture" begin
@@ -894,4 +916,32 @@ end
     @test all(3.9 .< r.pressure[1:2] ./ r.pressure[2:3] .< 4.1)
     @test r.state[3] > 1e3 * eps()
     @test 0 < r.reference_change <= 1e-3 * r.state[3]
+end
+
+@testset "Partially open domains: convergence in time with branch transitions along the trajectory" begin
+    # Supplementary evidence. The switching fixture has face velocities that
+    # change sign and Koren limiter faces that change branch along its
+    # trajectories. Finitely many such transitions keep second order, but the
+    # defect of a step containing one depends on where it falls in the step,
+    # so the individual ratios fluctuate; the test asserts that transitions
+    # occur, that every error component decreases under step halving, and
+    # that the mean observed order over the four halvings is two. Measured
+    # (8 to 128 steps; 44 sign and 1282 limiter-branch face-steps along the
+    # 128-step run): state ratios 4.333, 3.627, 4.337, 3.999 (mean order
+    # 2.02); pressure 4.081, 4.036, 3.957, 3.709 (1.98); indicator 3.406,
+    # 8.256, 3.165, 3.003.
+    # Across a transition the reference integrator also loses its order, so
+    # it takes more substeps than for the smooth fixture.
+    r = _po_order_study(4; counts=(8, 16, 32, 64, 128), fixture=:switching, substeps=4096)
+    @test !r.smooth && r.transitions.signs > 0 && r.transitions.branches > 0
+    @test all(==(0.5), r.thetas)
+    @test maximum(r.constraints) <= 1e-13
+    for k in 1:7
+        e = [c[k] for c in r.components]
+        @test all(e[1:end-1] .> e[2:end])
+    end
+    mean_order(e) = log2(e[1] / e[end]) / (length(e) - 1)
+    @test 1.9 <= mean_order(r.state) <= 2.1
+    @test 1.9 <= mean_order(r.pressure) <= 2.1
+    @test 0 < r.reference_change <= 1e-3 * r.state[end]
 end
