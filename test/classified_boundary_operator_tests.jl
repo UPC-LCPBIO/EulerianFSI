@@ -829,6 +829,69 @@ end
     end
 end
 
+@testset "Classified operators: the pressure solve and its gauge" begin
+    for (name, _) in _CB_CONFIGURATIONS
+        g = _cb_configuration(name)
+        ops = build_classified_operators(g)
+        D, H = Matrix(ops.D), Matrix(ops.H)
+        closed = name in _CB_CLOSED
+        rhs = vec(_cb_cells(g; seed=6))
+        closed && (rhs[1] -= sum(ops.cell_volume .* rhs) / ops.cell_volume[1])
+        sol = solve_classified_pressure(ops, rhs)
+        @test D * (H * sol.p) == rhs
+        @test iszero(sol.multiplier)
+        closed && @test iszero(sum(ops.cell_volume .* sol.p))
+        # D H p = D w gives the M-orthogonal projection w - H p onto ker D;
+        # on a closed domain D w is compatible for every w.
+        w = _cb_free(ops; seed=7)
+        pw = solve_classified_pressure(ops, D * w).p
+        projected = w .- H * pw
+        @test iszero(D * projected)
+        @test iszero(transpose(H * pw) * Diagonal(ops.velocity_mass) * projected)
+        if closed
+            # Any defect is refused in exact arithmetic, before the solve.
+            bad = copy(rhs)
+            bad[2] += _CQ(1, 10^6)
+            err = try solve_classified_pressure(ops, bad); nothing catch e; e end
+            @test err isa ArgumentError && occursin("does not absorb incompatible data", err.msg)
+        end
+    end
+    # Floating point on the closed cavity. The divergence of a large field
+    # with cancelling face fluxes is compatible in exact arithmetic, but its
+    # weighted sum carries the rounding of the fluxes; the bound must then be
+    # taken from sum_K W_K (|D| |w|)_K. A defect well above that bound is
+    # still refused, and the multiplier of an accepted solve stays at the
+    # rounding level of the bound.
+    g = _cb_geometry(6, 5; h=0.25)
+    g = ClassifiedMACGeometry(6, 5, Float64.(g.dx_c), Float64.(g.dy_c), Float64.(g.dx_f), Float64.(g.dy_f);
+                              periodic_x=false, periodic_y=false)
+    ops = build_classified_operators(g)
+    psi = [sin(1.3 * i + 0.7 * j) * (i - 1) * (7 - i) * (j - 1) * (6 - j) for i in 1:7, j in 1:6]   # zero on the boundary
+    U = zeros(7, 5)
+    V = zeros(6, 6)
+    for j in 1:5, i in 2:6
+        U[i, j] = 1e8 * (psi[i, j + 1] - psi[i, j]) / g.dy_c[j]
+    end
+    for j in 2:5, i in 1:6
+        V[i, j] = -1e8 * (psi[i + 1, j] - psi[i, j]) / g.dx_c[i]
+    end
+    w = classified_velocity_vector(ops, U, V) .+ [sin(3.0 * k) for k in 1:ops.nfree]
+    rhs = ops.D * w
+    scale = sum(ops.cell_volume .* (abs.(ops.D) * abs.(w)))
+    sol = solve_classified_pressure(ops, rhs; scale=scale)
+    @test abs(sum(ops.cell_volume .* sol.p)) <= 1e-12 * maximum(abs, sol.p)
+    @test abs(sol.multiplier) * sum(ops.cell_volume) <= 64 * 30 * eps() * scale
+    @test maximum(abs, ops.D * (ops.H * sol.p) .- rhs) <= 1e-6 * maximum(abs, rhs)
+    shifted = rhs .+ 1e-6 * scale / sum(ops.cell_volume)
+    @test_throws ArgumentError solve_classified_pressure(ops, shifted; scale=scale)
+    @test_throws DimensionMismatch solve_classified_pressure(ops, zeros(29))
+    # With a pressure face D H is invertible and no gauge is imposed.
+    open = build_classified_operators(ClassifiedMACGeometry(6, 5, g.dx_c, g.dy_c, g.dx_f, g.dy_f;
+                                                            periodic_x=false, periodic_y=false, top=:pressure))
+    sol = solve_classified_pressure(open, ones(30))
+    @test sol.multiplier == 0 && maximum(abs, open.D * (open.H * sol.p) .- 1) <= 1e-12
+end
+
 # ------------------------------------------------------------------------------
 # Consistency
 # ------------------------------------------------------------------------------

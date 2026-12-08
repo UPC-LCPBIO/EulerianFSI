@@ -93,6 +93,7 @@ export ClassifiedMACGeometry,
        build_classified_gauged_saddle_matrix,
        classified_divergence_compatibility,
        solve_classified_saddle,
+       solve_classified_pressure,
        classified_boundary_velocity_flux,
        assemble_classified_resource_operator,
        classified_resource_boundary_transfers
@@ -1037,6 +1038,54 @@ function solve_classified_saddle(
     K = build_classified_gauged_saddle_matrix(ops, L, b, gamma)
     solution = _saddle_solve(K, vcat(r, vec(g), zero(eltype(r))))
     return (u = solution[1:nu], p = solution[nu + 1:nu + nc], multiplier = solution[end])
+end
+
+"""
+    solve_classified_pressure(ops, rhs; scale, rtol, atol=0) -> (p, multiplier)
+
+Solve `D H p = rhs` for a cell array `rhs`. With a pressure face `D H` is
+invertible and `multiplier = 0`. Without pressure faces `H 1 = 0` and the
+range of `D H` is the `W`-orthogonal complement of the constants: the
+right-hand side must be compatible, `|<1, rhs>_W| <= atol + rtol * scale`,
+otherwise an `ArgumentError` is raised before any solve. The bordered system
+
+    [D H  1; 1' W  0] [p; mu] = [rhs; 0]
+
+is then solved, so that `<1, p>_W = 0`, and the multiplier `mu`, equal to
+`<1, rhs>_W / <1, 1>_W` and therefore zero in exact arithmetic for compatible
+data, is returned. `scale` bounds the magnitude of the terms whose rounding
+enters the weighted sum; it defaults to `sum_K W_K |rhs_K|`, which is too
+small when `rhs` is the divergence `D w` of a large field `w` with cancelling
+face fluxes (then pass `sum_K W_K (|D| |w|)_K`). In floating point `rtol`
+defaults to `64 n eps`, with `n` the number of cells; in exact arithmetic the
+data must be compatible exactly.
+"""
+function solve_classified_pressure(
+    ops::ClassifiedMACOperators,
+    rhs::AbstractVector;
+    scale = nothing,
+    rtol = nothing,
+    atol::Real = 0,
+)
+    nc = length(ops.cell_volume)
+    length(rhs) == nc || throw(DimensionMismatch("rhs must have $nc cell values."))
+    DH = sparse(ops.D * ops.H)
+    if _is_open(ops)
+        return (p = _saddle_solve(DH, rhs), multiplier = zero(eltype(rhs)))
+    end
+    compatibility = classified_divergence_compatibility(ops, rhs)
+    T = typeof(compatibility.scale)
+    bound = scale === nothing ? compatibility.scale : T(scale)
+    tolerance = atol + (rtol === nothing ? _compatibility_rtol(T, nc) : rtol) * bound
+    abs(compatibility.defect) <= tolerance || throw(ArgumentError(
+        "Incompatible pressure data on a domain without pressure faces: <1, rhs>_W = " *
+        "$(compatibility.defect) exceeds the tolerance $tolerance (scale $bound). " *
+        "The gauge multiplier does not absorb incompatible data."
+    ))
+    weight_row = sparse(reshape(T.(ops.cell_volume), 1, nc))
+    K = [DH  sparse(ones(T, nc, 1)); weight_row  spzeros(T, 1, 1)]
+    solution = _saddle_solve(K, vcat(rhs, zero(T)))
+    return (p = solution[1:nc], multiplier = solution[end])
 end
 
 # ==============================================================================
