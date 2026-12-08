@@ -43,5 +43,6 @@ include("references/HomogeneousExpansion.jl")
 include("cases/HomogeneousExpansionCase.jl")
 include("references/TwistedExpansion.jl")
 include("ManufacturedForcing.jl")
+include("cases/TwistedExpansionCase.jl")
 
 end # module GrowthBenchmarks

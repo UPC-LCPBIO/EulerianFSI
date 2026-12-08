@@ -48,23 +48,26 @@ function phase_cell_averages(signed_distance, grid; width::Real, n::Integer=8, s
 end
 
 """
-    face_mean_velocities(u, v, grid; n=8) -> (U, V)
+    face_mean_velocities(u, v, grid; n=8, subdivisions=1) -> (U, V)
 
 Exact face means (to quadrature accuracy) of the velocity components
 `u(x, y)` and `v(x, y)` on the MAC faces of `grid`: `U[i, j]` is the mean of
 `u(x_u[i], y)` over the face height and `V[i, j]` the mean of `v(x, y_v[j])`
 over the face width. The face mean of the normal component is the flux per
 unit length, so `D u` equals the cell mean of the continuous divergence.
+Each face is split into `subdivisions` equal parts with `n` points each.
 """
-function face_mean_velocities(u, v, grid; n::Integer=8)
+function face_mean_velocities(u, v, grid; n::Integer=8, subdivisions::Integer=1)
     Nx, Ny = grid.Nx, grid.Ny
     U = zeros(Float64, Nx + 1, Ny)
     V = zeros(Float64, Nx, Ny + 1)
+    m = subdivisions
+    average(f, a, b) = sum(interval_average(f, a + (k - 1) * (b - a) / m, a + k * (b - a) / m, n) for k in 1:m) / m
     for j in 1:Ny, i in 1:(Nx + 1)
-        U[i, j] = interval_average(y -> u(grid.x_u[i], y), grid.y_v[j], grid.y_v[j + 1], n)
+        U[i, j] = average(y -> u(grid.x_u[i], y), grid.y_v[j], grid.y_v[j + 1])
     end
     for j in 1:(Ny + 1), i in 1:Nx
-        V[i, j] = interval_average(x -> v(x, grid.y_v[j]), grid.x_u[i], grid.x_u[i + 1], n)
+        V[i, j] = average(x -> v(x, grid.y_v[j]), grid.x_u[i], grid.x_u[i + 1])
     end
     return U, V
 end

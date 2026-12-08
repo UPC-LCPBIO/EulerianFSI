@@ -182,3 +182,37 @@ end
         @test abs(exy - s1 * big(q)) <= 4eps() * l
     end
 end
+
+@testset "Uniform-phase twisted expansion runs" begin
+    p = GBT.twisted_expansion_parameters()
+    p["T"] = 0.5
+    tw = GBT.twisted_reference(p)
+    # The graded phase needs the resource source of the scheme.
+    sim0, init = GBT.build_twisted_expansion(p, tw; N=8, steps=16)
+    @test init.constraint_linf <= 1e-13 && init.projection_change_max <= 1e-12   # exact face means are compatible
+    z0 = GBT.semidiscrete_state(sim0)
+    z = GBT.semidiscrete_reference(sim0.context, z0, 0.0, p["T"]; substeps=1024)
+    zc = GBT.semidiscrete_reference(sim0.context, z0, 0.0, p["T"]; substeps=512)
+    change = maximum(maximum(abs, getfield(z, f) .- getfield(zc, f)) for f in fieldnames(GBT.SemidiscreteState))
+    states = Float64[]
+    for steps in (16, 32, 64, 128)
+        sim, _ = GBT.build_twisted_expansion(p, tw; N=8, steps=steps)
+        result = GBT.run_fixed_steps!(sim, p["T"])
+        @test result.status === :completed && result.stats["theta_max"] == 0.5
+        @test result.stats["phi_min"] == 1.0 == result.stats["phi_max"]
+        @test result.stats["mixture_defect"] <= 1e-13 && result.stats["resource_defect"] <= 1e-13
+        @test sim.context.models.body_force.evaluations == steps + 1                # one per new stage time
+        push!(states, GBT.semidiscrete_errors(sim, z).state)
+    end
+    # At this resolution the ratios are pre-asymptotic (about 2.6, 2.9, 3.2):
+    # the errors decrease and the ratios increase without exceeding 4.
+    ratios = states[1:end-1] ./ states[2:end]
+    @test issorted(states; rev=true) && issorted(ratios) && all(ratios .< 4.2)
+    @test change <= 1e-3 * minimum(states)
+    # Against the exact solution the twist (radius 1.3 cells at N = 8) is not
+    # resolved; the errors are only required to be finite here.
+    sim, _ = GBT.build_twisted_expansion(p, tw; N=8, steps=16)
+    GBT.run_fixed_steps!(sim, p["T"])
+    e = GBT.twisted_expansion_errors(sim, tw, p)
+    @test all(isfinite, values(e)) && e.phi == 0.0
+end
