@@ -1314,8 +1314,11 @@ end
 Outward resource transfers through the boundary faces at the state `y`, with
 the data of [`assemble_classified_resource_operator`](@ref): the advective
 transfer `Q^+ y_K + Q^- c_in` (inlet and pressure faces) and the diffusive
-transfer `T_f (y_K - c_D)` (Dirichlet sides), by side and in total. The cell
-sum of `A W y + s` equals minus the consumption minus the total transfer.
+transfer `T_f (y_K - c_D)` (Dirichlet sides), by side (`advective`,
+`diffusive`) and in total (`total`). The diffusive transfers are also summed
+by face class: `diffusive_wall` over the wall faces and `diffusive_open` over
+the inlet and pressure faces. The cell sum of `A W y + s` equals minus the
+consumption minus the total transfer.
 """
 function classified_resource_boundary_transfers(
     ops::ClassifiedMACOperators,
@@ -1335,17 +1338,24 @@ function classified_resource_boundary_transfers(
     T = promote_type(eltype(U), eltype(V), eltype(y), eltype(diffusivity), eltype(g.dx_c))
     advective = Dict(side => zero(T) for side in SIDES)
     diffusive = Dict(side => zero(T) for side in SIDES)
+    diffusive_wall = zero(T)
+    diffusive_open = zero(T)
     for (side, class, k, i, j, _, area, half, outward) in _resource_boundary_faces(g, U, V)
         if class !== :wall
             Q = area * outward
             advective[side] += max(Q, zero(Q)) * y[i, j] + min(Q, zero(Q)) * data_in[side][k]
         end
         c_D = data_D[side]
-        c_D === nothing || (diffusive[side] += area * diffusivity[i, j] / half * (y[i, j] - c_D[k]))
+        if c_D !== nothing
+            transfer = area * diffusivity[i, j] / half * (y[i, j] - c_D[k])
+            diffusive[side] += transfer
+            class === :wall ? (diffusive_wall += transfer) : (diffusive_open += transfer)
+        end
     end
     adv = NamedTuple{SIDES}(Tuple(advective[s] for s in SIDES))
     dif = NamedTuple{SIDES}(Tuple(diffusive[s] for s in SIDES))
-    return (advective = adv, diffusive = dif, total = sum(values(adv)) + sum(values(dif)))
+    return (advective = adv, diffusive = dif, total = sum(values(adv)) + sum(values(dif)),
+            diffusive_wall = diffusive_wall, diffusive_open = diffusive_open)
 end
 
 end # module ClassifiedBoundaryOperators

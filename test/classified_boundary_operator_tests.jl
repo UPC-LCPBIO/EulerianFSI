@@ -1106,6 +1106,23 @@ end
         y = [_CQ(2 + i - j, 3) for i in 1:g.Nx, j in 1:g.Ny]
         transfers = classified_resource_boundary_transfers(ops, U, V, y, Dr; inflow=inflow, dirichlet=dirichlet)
         @test sum(A * (ops.cell_volume .* vec(y)) .+ s) == -sum(ops.cell_volume .* vec(d) .* vec(y)) - transfers.total
+        # The diffusive transfers split by face class: wall faces, and inlet
+        # or pressure faces.
+        @test transfers.diffusive_wall + transfers.diffusive_open == sum(values(transfers.diffusive))
+        manual_wall, manual_open = zero(_CQ), zero(_CQ)
+        for (side, classes, n) in ((:bottom, g.bottom, g.Nx), (:top, g.top, g.Nx), (:left, g.left, g.Ny), (:right, g.right, g.Ny))
+            c_D = get(dirichlet, side, nothing)
+            (isempty(classes) || c_D === nothing) && continue
+            for k in 1:n
+                i, j = side === :bottom ? (k, 1) : side === :top ? (k, g.Ny) : side === :left ? (1, k) : (g.Nx, k)
+                area = side in (:bottom, :top) ? g.dx_c[i] : g.dy_c[j]
+                half = side === :bottom ? g.dy_f[1] / 2 : side === :top ? g.dy_f[g.Ny + 1] / 2 :
+                       side === :left ? g.dx_f[1] / 2 : g.dx_f[g.Nx + 1] / 2
+                transfer = area * Dr[i, j] / half * (y[i, j] - c_D[k])
+                classes[k] === :wall ? (manual_wall += transfer) : (manual_open += transfer)
+            end
+        end
+        @test transfers.diffusive_wall == manual_wall && transfers.diffusive_open == manual_open
         # With a volume source S_c >= 0 the load is s + W S_c, and
         # sum(A W y + s + W S_c) = <1, S_c>_W - <d, y>_W - outward boundary transfers.
         source = [_CQ(mod(i + 2j, 4), 3) for i in 1:g.Nx, j in 1:g.Ny]
