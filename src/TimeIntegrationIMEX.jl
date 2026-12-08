@@ -83,7 +83,10 @@ export FSIState,
        open_channel_boundary_conditions,
        StructurePreservingPredictorCorrector,
        PredictorCorrectorStepReport,
-       diagnostic_pressure
+       diagnostic_pressure,
+       predictor_corrector_tendencies,
+       predictor_corrector_cache,
+       restore_predictor_corrector_cache!
 
 # ==============================================================================
 # TIME TABLEAU

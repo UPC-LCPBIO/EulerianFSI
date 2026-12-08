@@ -461,10 +461,35 @@ With `<y> = sum_K |K| y_K`, `Bnd(.)` the integrated outward flux through
   `non_spd_cells`: diagnostics of the stored Float64 components of
   `exp(Psi^{n+1})`, whose relative errors in `det` and in the smaller
   eigenvalue are of size `eps exp(2 r_max)`;
-- `psi_reconstructed`: whether `Psi^n` was reconstructed from `state.sigma_*`.
+- `psi_reconstructed`: whether `Psi^n` was reconstructed from `state.sigma_*`;
+- `ledger`: the components of the discrete balances of the step, from which
+  the four defects above can be recomposed (see below).
 
 The balance defects vanish in exact arithmetic; in floating point they are at
 rounding level. No stage multiplier is reported.
+
+`ledger` is a named tuple with `dt`, the resource weights
+`weights = (1 - theta, theta)` and, for `j = 0, 1`:
+
+- `phase_integral`, `resource_integral`: `(<phi^n>, <phi^{n+1}>)` and
+  `(<c^n>, <c^{n+1}>)`;
+- `mixture_outflow`: `Bnd(u)` for `u^n`, `u~`, `u^{n+1}`; `growth_production`:
+  `<G>` for the same three states;
+- `phase_outflow`: `(Bnd(F_0), Bnd(F_1))`, the UWCDI fluxes;
+  `phase_production`: `(<phi_0 G_0>, <phi_1 G_1>)`;
+- `consumption`: `(<d_0 c^n>, <d_1 c^{n+1}>)`, with the frozen coefficients;
+- `resource_advective_outflow`, `resource_diffusive_wall`,
+  `resource_diffusive_outlet`: the outward resource transfers through `Gamma`
+  (advective), `Gamma_0` (diffusive) and `Gamma` (diffusive), each
+  `(Phi_0(c^n), Phi_1(c^{n+1}))` with the fluxes frozen at evaluation `j`;
+- `resource_source`: `(<S_0>, <S_1>)`, the integrated volume sources of the
+  resource load (zero unless a source is prescribed).
+
+With `<y> = sum_K |K| y_K`, the balances read
+`<phi^{n+1}> - <phi^n> = dt/2 sum_j (phase_production_j - phase_outflow_j)`,
+the complement uses `growth_production_j - phase_production_j` and
+`mixture_outflow_j - phase_outflow_j`, and
+`<c^{n+1}> - <c^n> = dt sum_j w_j (resource_source_j - consumption_j - transfers_j)`.
 """
 struct PredictorCorrectorStepReport
     transport_cfl::Float64
@@ -489,6 +514,7 @@ struct PredictorCorrectorStepReport
     maximum_abs_sigma_determinant_error::Float64
     non_spd_cells::Int
     psi_reconstructed::Bool
+    ledger::NamedTuple
 end
 
 # ==============================================================================
@@ -919,6 +945,32 @@ function _pc_resource_boundary_outflow(freeze, V, y, metrics::MeshMetrics)
     return total
 end
 
+"""
+The outward resource transfers of `_pc_resource_boundary_outflow`, separated
+into the advective transfer through `Gamma` and the diffusive transfers through
+`Gamma_0` and `Gamma`.
+"""
+function _pc_resource_boundary_transfers(freeze, V, y, metrics::MeshMetrics)
+    Nx, Ny = metrics.Nx, metrics.Ny
+    D = freeze.diffusivity
+    samples = freeze.samples
+    advective = 0.0
+    wall = 0.0
+    outlet = 0.0
+    for i in 1:Nx
+        area = metrics.dx_c[i]
+        if samples.resource_wall !== nothing
+            wall += area * D[i, 1] / (metrics.dy_f[1] / 2) * (y[i, 1] - samples.resource_wall[i])
+        end
+        Q = area * V[i, Ny + 1]
+        advective += max(Q, 0.0) * y[i, Ny] + min(Q, 0.0) * samples.resource_inflow[i]
+        if samples.resource_outlet !== nothing
+            outlet += area * D[i, Ny] / (metrics.dy_f[Ny + 1] / 2) * (y[i, Ny] - samples.resource_outlet[i])
+        end
+    end
+    return (advective = advective, wall = wall, outlet = outlet)
+end
+
 # ==============================================================================
 # STEP
 # ==============================================================================
@@ -1048,6 +1100,23 @@ function _integrate_step_predictor_corrector!(
         theta * (_cell_integral(Ft.consumption .* c_1, metrics) + _pc_resource_boundary_outflow(Ft, V_t, c_1, metrics))
     )
     sigma_diagnostics = structure_tensor_diagnostics(sigma_xx, sigma_yy, sigma_xy)
+    transfers_n = _pc_resource_boundary_transfers(Fn, V_n, c_n, metrics)
+    transfers_1 = _pc_resource_boundary_transfers(Ft, V_t, c_1, metrics)
+    ledger = (
+        dt = dt,
+        weights = (explicit_weight, theta),
+        phase_integral = (_cell_integral(phi_n, metrics), _cell_integral(phi_1, metrics)),
+        resource_integral = (_cell_integral(c_n, metrics), _cell_integral(c_1, metrics)),
+        mixture_outflow = (outflow_n, outflow_t, outflow_1),
+        growth_production = (_cell_integral(Fn.G, metrics), _cell_integral(G_t, metrics), _cell_integral(G_1, metrics)),
+        phase_outflow = (flux_n, flux_t),
+        phase_production = (_cell_integral(phi_n .* Fn.G, metrics), _cell_integral(phi_t .* G_t, metrics)),
+        consumption = (_cell_integral(Fn.consumption .* c_n, metrics), _cell_integral(Ft.consumption .* c_1, metrics)),
+        resource_advective_outflow = (transfers_n.advective, transfers_1.advective),
+        resource_diffusive_wall = (transfers_n.wall, transfers_1.wall),
+        resource_diffusive_outlet = (transfers_n.outlet, transfers_1.outlet),
+        resource_source = (0.0, 0.0),
+    )
     report = PredictorCorrectorStepReport(
         cfl_n,
         cfl_t,
@@ -1071,6 +1140,7 @@ function _integrate_step_predictor_corrector!(
         sigma_diagnostics.maximum_abs_determinant_error,
         sigma_diagnostics.non_spd_count,
         reconstructed,
+        ledger,
     )
 
     # Atomic commit of Y^{n+1} and of the authoritative logarithm.
@@ -1170,4 +1240,155 @@ function diagnostic_pressure(state::FSIState, t::Real, context::IMEXContext, wor
         copy(state.phi), copy(psi_p), copy(psi_q), copy(state.resource),
         copy(state.U), copy(state.V), Float64(t), context,
     )
+end
+
+# ==============================================================================
+# READ-ONLY EVALUATION AND WORKSPACE TRANSFER
+# ==============================================================================
+
+raw"""
+    predictor_corrector_tendencies(phi, psi_p, psi_q, resource, U, V, t, context) -> NamedTuple
+
+Right-hand sides of the semi-discrete system of
+`StructurePreservingPredictorCorrector` at the state
+`Y = (phi, Psi = [psi_p psi_q; psi_q -psi_p], c = resource, u = (U, V))` and
+time `t`:
+
+    dphi/dt = R,   dPsi/dt = (Jp, Jq),   dm/dt = A m + s,
+    du/dt = E + L u - H p,   D u = G(phi, c),
+
+with `m = W c`. The returned named tuple contains `G`, `R`, `Jp`, `Jq`, the
+sparse resource operator `A` and load `s` (in mass form), the explicit
+acceleration `E`, the homogeneous viscous operator `L` and the velocity vector
+`u` (in the layout of `OpenChannelOperators`), the cell viscosities `nu`, and
+the static operators `D`, `H`, `cell_volume` and `velocity_mass`. Boundary
+data are sampled at `t`.
+
+This is the evaluation used by each stage of the scheme, exposed so that
+reference solutions of the semi-discrete system can be computed by an
+independent time integrator. It does not apply the admissibility policy of the
+scheme, does not modify its arguments, and does not use the workspace. The
+caller supplies the logarithm `Psi` directly.
+"""
+function predictor_corrector_tendencies(phi, psi_p, psi_q, resource, U, V, t::Real, context::IMEXContext)
+    context.numerics.scheme isa StructurePreservingPredictorCorrector || throw(ArgumentError(
+        "predictor_corrector_tendencies is defined for StructurePreservingPredictorCorrector."
+    ))
+    isfinite(t) || throw(ArgumentError("t must be finite."))
+    metrics = context.metrics
+    Nx, Ny = metrics.Nx, metrics.Ny
+    for (name, field, shape) in (
+        ("phi", phi, (Nx, Ny)), ("psi_p", psi_p, (Nx, Ny)), ("psi_q", psi_q, (Nx, Ny)),
+        ("resource", resource, (Nx, Ny)), ("U", U, (Nx + 1, Ny)), ("V", V, (Nx, Ny + 1)),
+    )
+        size(field) == shape || throw(DimensionMismatch("$name must have size $shape; received $(size(field))."))
+        all(isfinite, field) || throw(ArgumentError("$name contains non-finite values."))
+    end
+    F = _pc_freeze(
+        Float64.(phi), Float64.(psi_p), Float64.(psi_q), Float64.(resource),
+        Float64.(U), Float64.(V), Float64(t), context,
+    )
+    ops = context.scheme_operators
+    return (
+        G = F.G, R = F.R, Jp = F.Jp, Jq = F.Jq, A = F.A, s = F.s, E = F.E, L = F.L, u = F.u, nu = F.nu,
+        D = ops.D, H = ops.H, cell_volume = ops.cell_volume, velocity_mass = ops.velocity_mass,
+    )
+end
+
+raw"""
+    predictor_corrector_cache(workspace) -> NamedTuple
+
+Copy of the state that `StructurePreservingPredictorCorrector` keeps in the
+workspace between steps:
+
+- `psi_p`, `psi_q`: the authoritative trace-free logarithm `Psi`;
+- `sigma_xx`, `sigma_yy`, `sigma_xy`: the tensors last written to the state,
+  `exp(Psi)` in Float64;
+- `phi`, `resource`: the indicator and resource last committed by the scheme,
+  by which the admissibility policy recognizes generated fields;
+- `psi_valid`: whether the cache holds a committed state;
+- `psi_reconstructions`: how many steps reconstructed `Psi` from the state.
+
+Together with the state, this is what a checkpoint must store to continue a
+computation exactly: restarting from the state alone would reconstruct `Psi`
+from `exp(Psi)`, which is refused once the stored tensor is no longer
+unimodular to rounding, and would treat committed fields as external.
+"""
+function predictor_corrector_cache(work::IMEXWorkspace)
+    pc = work.predictor_corrector
+    return (
+        psi_p = copy(pc.psi_p),
+        psi_q = copy(pc.psi_q),
+        sigma_xx = copy(pc.sigma_xx_last),
+        sigma_yy = copy(pc.sigma_yy_last),
+        sigma_xy = copy(pc.sigma_xy_last),
+        phi = copy(pc.phi_last),
+        resource = copy(pc.resource_last),
+        psi_valid = pc.psi_valid,
+        psi_reconstructions = pc.psi_reconstructions,
+    )
+end
+
+raw"""
+    restore_predictor_corrector_cache!(workspace, cache)
+
+Restore a cache returned by `predictor_corrector_cache`, for instance from a
+checkpoint, into a workspace of the same grid. The restored cache must be
+consistent:
+
+- every array has the size of the workspace and is finite;
+- `sigma_*` equal `exp(Psi)` as computed by `sigma_from_psi!`, bitwise;
+- `phi` lies in `[0, 1]` and `resource` is non-negative, each up to the
+  rounding allowance with which the scheme accepts generated fields
+  (`1024 eps`, relative to the largest resource value for `resource`).
+
+An inconsistent cache raises an `ArgumentError` and leaves the workspace
+unchanged. A cache with `psi_valid = false` resets the workspace to its fresh
+state. The state itself is not touched; it must be restored separately.
+"""
+function restore_predictor_corrector_cache!(work::IMEXWorkspace, cache)
+    pc = work.predictor_corrector
+    shape = size(pc.psi_p)
+    if !cache.psi_valid
+        fresh = PredictorCorrectorWorkspace(shape...)
+        for name in fieldnames(PredictorCorrectorWorkspace)
+            setfield!(pc, name, getfield(fresh, name))
+        end
+        pc.psi_reconstructions = Int(cache.psi_reconstructions)
+        return work
+    end
+    fields = (
+        psi_p = cache.psi_p, psi_q = cache.psi_q,
+        sigma_xx = cache.sigma_xx, sigma_yy = cache.sigma_yy, sigma_xy = cache.sigma_xy,
+        phi = cache.phi, resource = cache.resource,
+    )
+    for (name, field) in pairs(fields)
+        size(field) == shape || throw(ArgumentError(
+            "The cached $name has size $(size(field)); the workspace requires $shape."
+        ))
+        all(isfinite, field) || throw(ArgumentError("The cached $name contains non-finite values."))
+    end
+    sxx, syy, sxy = zeros(shape), zeros(shape), zeros(shape)
+    sigma_from_psi!(sxx, syy, sxy, cache.psi_p, cache.psi_q)
+    (isequal(sxx, cache.sigma_xx) && isequal(syy, cache.sigma_yy) && isequal(sxy, cache.sigma_xy)) ||
+        throw(ArgumentError("The cached tensors are not exp(Psi) of the cached logarithm."))
+    tol = _PC_ROUNDING_ALLOWANCE
+    lo, hi = extrema(cache.phi)
+    (lo >= -tol && hi <= 1 + tol) || throw(ArgumentError(
+        "The cached indicator leaves [0, 1] beyond the rounding allowance (minimum = $lo, maximum = $hi)."
+    ))
+    c_min = minimum(cache.resource)
+    c_min >= -tol * max(1.0, maximum(abs, cache.resource)) || throw(ArgumentError(
+        "The cached resource is negative beyond the rounding allowance (minimum = $c_min)."
+    ))
+    copyto!(pc.psi_p, cache.psi_p)
+    copyto!(pc.psi_q, cache.psi_q)
+    copyto!(pc.sigma_xx_last, cache.sigma_xx)
+    copyto!(pc.sigma_yy_last, cache.sigma_yy)
+    copyto!(pc.sigma_xy_last, cache.sigma_xy)
+    copyto!(pc.phi_last, cache.phi)
+    copyto!(pc.resource_last, cache.resource)
+    pc.psi_valid = true
+    pc.psi_reconstructions = Int(cache.psi_reconstructions)
+    return work
 end
