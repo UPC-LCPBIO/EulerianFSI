@@ -1,66 +1,119 @@
 # EulerianFSI.jl
 
-A two-dimensional, fully Eulerian solver for fluid–structure interaction with hyperelastic solids, written in Julia. The original incompressible FSI configuration is preserved; optional growth introduces a prescribed nonzero velocity divergence.
+A two-dimensional, fully Eulerian finite-difference solver for
+fluid–structure interaction (FSI) with hyperelastic solids, written in Julia.
 
-The solver uses a staggered MAC grid, a fractional-step IMEX time integrator, and conservative diffuse-interface transport. Three phase-field discretizations are available: **CDI**, **ACDI**, and **UWCDI**.
+A single velocity field is defined on the whole domain. The solid is
+represented by a conservative diffuse-interface indicator `ϕ`, and its elastic
+state by a cell-centred structural tensor `σ`. The solver can optionally model
+volumetric growth driven by a transported resource `c`, through the
+constraint `∇·u = G(ϕ, c)`.
+
+## Overview
+
+- **Discretization:** staggered MAC grid, uniform or stretched
+  (`generate_grid`: `:uniform`, `:tanh_edges`, `:sinh_center`,
+  `:chebyshev_edges`, `:drop_centered`, `:boundary_layer_bottom`).
+- **Time integrators**, selected with `IMEXNumerics(scheme=...)`:
+  - `FourStageIMEXFractionalStep` (default): four-stage IMEX scheme with a
+    fractional-step projection;
+  - `StructurePreservingSSPIMEX2`: three-stage IMEX scheme with a logarithmic
+    representation of the structural tensor;
+  - `StructurePreservingPredictorCorrector`: linearly implicit
+    predictor-corrector for resource-driven growth in an open channel.
+- **Phase-field transport:** `CurrentCDIPhaseField` (CDI),
+  `JainACDIPhaseField` (ACDI [1]) and `PirozzoliUWCDIPhaseField` (UWCDI [2]).
+- **Closures:**
+  - growth sources: `NoGrowth`, `ConstantIntrinsicGrowth` (`G = ϕ g₀`) and
+    `SaturatingResourceGrowth` (Monod type, `G = ϕ g c/(K + c)`);
+  - growth tensors: `IsotropicGrowthTensor` and `DirectionalGrowthTensor`,
+    with `tr K_g = G`;
+  - constant or harmonic phase-weighted viscosity and resource diffusivity;
+  - `SaturatingResourceConsumption`;
+  - `LinearInternalTensorStress`;
+  - `MaxwellRelaxation`;
+  - `DiffuseAreaCapillarity`;
+  - constant and Kolmogorov body forces;
+  - a geometric extension of `σ` outside the solid
+    (`GeometricStructureExtension`).
+- **Linear solvers:** sparse direct or GMRES for the stage systems, with an
+  algebraic-multigrid-preconditioned projection.
 
 ## Installation
 
-Julia 1.12 is recommended. From the repository root:
+The package requires Julia ≥ 1.10, and continuous integration uses Julia 1.12.
+From the repository root:
 
 ```bash
 julia --project=. -e 'using Pkg; Pkg.instantiate()'
 ```
 
-## Examples
+## Repository layout
 
-Lid-driven cavity with a deformable disk:
+- `src/`: solver modules (grid, operators, projection, transport,
+  constitutive closures, time integration).
+- `scripts/benchmarks/`: simulation drivers and a convergence post-processor.
+- `data/benchmarks/`: a digitized reference trajectory for the lid-driven
+  cavity [3].
+- `test/`: unit, property and temporal-convergence tests.
+
+## Example drivers
+
+Lid-driven cavity with a deformable disk, compared with the digitized
+reference trajectory of [3]:
 
 ```bash
 julia --project=. scripts/benchmarks/run_sugiyama_lid_driven_cavity.jl --N=128 --T=20 --phase-field=acdi
 ```
 
-Wall-supported filament under Kolmogorov forcing:
+Wall-supported hyperelastic filament under Kolmogorov forcing:
 
 ```bash
 julia --project=. scripts/benchmarks/run_wall_supported_filament_kolmogorov_flow.jl --N=128 --T=10 --phase-field=uwcdi
 ```
 
-Select `--phase-field=current_cdi`, `acdi`, or `uwcdi`. Use `--N`, `--T`, and the optional method-specific flags to change the configuration. Results, diagnostics, and figures are saved under `outputs/`.
-
-For refinement studies, use `scripts/benchmarks/analyze_convergence.jl` on a completed cavity study directory.
-
-## Layout
-
-- `src/` — FSI solver and numerical methods
-- `scripts/benchmarks/` — example simulations and convergence analysis
-- `data/benchmarks/` — reference cavity trajectory
-- `test/` — numerical checks
-
-Run the tests with:
+Biofilm growth in an x-periodic channel with an open upper edge (uses
+`StructurePreservingSSPIMEX2` with `open_outlet=true` by default):
 
 ```bash
-julia --project=. test/runtests.jl
+julia --project=. scripts/benchmarks/run_biofilm_growth.jl --N=64 --T=4
 ```
 
-The benchmark drivers retain their configured defaults unless overridden from the command line.
+- `--phase-field` accepts `current_cdi` (default), `acdi` or `uwcdi`.
+- `--N` and `--T` set the resolution and the final time. Method-specific
+  options are listed in the argument parser of each driver.
+- The cavity driver accepts `--scheme=sp` to select
+  `StructurePreservingSSPIMEX2`, which requires `--phase-field=uwcdi`.
+- The drivers keep their configured defaults unless these are overridden from
+  the command line.
+- Results, diagnostics and figures are written under `outputs/`.
+- `scripts/benchmarks/analyze_convergence.jl --study-dir=<path>` summarizes a
+  completed cavity mesh-refinement study.
 
-## Optional volumetric growth and resource transport (development)
+No driver is provided for `StructurePreservingPredictorCorrector`. It is
+available through the API only (see below).
 
-The solver additionally supports a single-velocity growth formulation with
-`∇·u = G(ϕ,c)` and a kinematic growth tensor `K_g` satisfying
-`tr(K_g) = G`. Available closures include constant and Monod-type volumetric
-sources, isotropic or directionally prescribed growth, resource diffusion,
-conservative resource advection, and saturating consumption.
+## Default four-stage IMEX scheme
 
-All original FTaC benchmark scripts remain unchanged. The legacy six-array
-`FSIState(U,V,phi,sigma_xx,sigma_yy,sigma_xy)` constructor automatically
-creates a zero resource field; the five-argument `FSIBoundaryConditions`
-constructor reuses phase-field boundary conditions for the unused resource.
-`FSIModels()` defaults to `NoGrowth()`, `NoDiffusion()`, and
-`NoResourceConsumption()`.
+`FourStageIMEXFractionalStep` combines:
 
-New simulations should explicitly construct:
+- a third-order explicit tableau;
+- a second-order implicit tableau;
+- a projection that enforces `D_h u = G` at every stage.
+
+Because the velocity is advanced by a fractional step, the method is not
+assigned a global formal order of accuracy. The projection produces a
+numerical correction potential, which is not identified with the physical
+pressure.
+
+## Volumetric growth and resource transport
+
+With growth, the velocity satisfies `∇·u = G(ϕ, c)`, and the kinematic growth
+tensor `K_g` satisfies `tr(K_g) = G`. The resource is transported by
+conservative upwind advection, implicit diffusion and saturating consumption.
+No field is clipped.
+
+A simulation with a resource field uses the full constructors:
 
 ```julia
 state = FSIState(U, V, phi, c, sigma_xx, sigma_yy, sigma_xy)
@@ -73,22 +126,34 @@ models = FSIModels(
 )
 ```
 
-Then build an `IMEXContext` and use `make_velocity_compatible!` before the
-first `integrate_step!`. The boundary conditions **must** permit the net flux
-required by the growth source:
+Next, build an `IMEXContext` with `build_imex_context` and call
+`make_velocity_compatible!` before the first `integrate_step!`.
+
+The boundary conditions **must** permit the net flux that the growth source
+requires:
 
 ```math
 \int_\Omega G\,dV = \int_{\partial\Omega} \mathbf{u}\cdot\mathbf{n}\,dS.
 ```
 
-Consequently, the original sealed/periodic benchmark domains cannot simply
-be run with everywhere-positive growth. Configure an open-flow problem or a
-compatible volume source and verify the boundary treatment before use.
+Sealed or fully periodic domains are therefore incompatible with
+everywhere-positive growth. Such problems need an open-flow configuration or a
+compatible volume source, and the boundary treatment should be verified
+before use.
 
-## Structure-preserving time integration (optional)
+Constructors for configurations without a resource:
 
-`StructurePreservingSSPIMEX2` is an alternative three-stage IMEX scheme. The
-four-stage scheme remains the default. Select it with
+- `FSIState(U, V, phi, sigma_xx, sigma_yy, sigma_xy)` creates a zero resource
+  field. It is suitable only for configurations without resource-dependent
+  growth.
+- The five-argument `FSIBoundaryConditions` reuses the phase-field boundary
+  conditions for the unused resource.
+- `FSIModels()` defaults to a system without growth, viscosity, diffusion,
+  consumption, elasticity or capillarity.
+
+## `StructurePreservingSSPIMEX2`
+
+An alternative three-stage IMEX scheme, which can be selected as follows:
 
 ```julia
 numerics = IMEXNumerics(
@@ -97,65 +162,85 @@ numerics = IMEXNumerics(
 )
 ```
 
-- The structural tensor is advanced as `σ = exp(Ψ)` with traceless `Ψ`
-  (`LogStructureTensor`). In exact arithmetic `σ` is symmetric positive
-  definite with `det σ = 1` for every `Ψ`. In Float64 the reconstructed
-  components carry relative errors of about `ε e^{2r}` in `det σ` and in the
-  smaller eigenvalue, where `r = |Ψ|` and `ε` is the machine epsilon. These
-  errors are about `1e-7` at `r = 10`, and positive definiteness of the stored
-  components is not ensured beyond `r ≈ 18`. The step report records
+The scheme combines:
+
+- an explicit SSPRK(2,2) part;
+- an implicit trapezoidal part, for viscosity and resource diffusion;
+- incremental pressure correction.
+
+The structural tensor is advanced as `σ = exp(Ψ)`, where `Ψ` is traceless
+(`LogStructureTensor`, following [4]).
+
+### Properties
+
+- **Elastic admissibility, in exact arithmetic.** `σ = exp(Ψ)` is symmetric
+  positive definite with `det σ = 1` for every `Ψ`.
+- **Elastic admissibility, in Float64.** The reconstructed components carry
+  relative errors of about `ε e^{2r}` in `det σ` and in the smaller
+  eigenvalue. Here `r = |Ψ|` and `ε` is the machine epsilon. These errors are
+  about `1e-7` at `r = 10`. Beyond `r ≈ 18`, positive definiteness of the
+  stored components is not ensured. The step report records
   `maximum_log_tensor_norm` (`r_max`) for monitoring.
-- The phase field is transported by UWCDI with the realized divergence of the
-  discrete velocity as source. Under the transport CFL condition, `0 ≤ ϕ ≤ 1`
-  holds up to round-off, and the biomass balance closes to round-off
-  (`StructurePreservingStepReport`).
-- An inadmissible step throws `InadmissibleTimeStep` without modifying the
-  state; `integrate_step_admissible!` retries it with a halved time step.
-- The pressure is treated by incremental correction. In temporal
-  self-convergence tests at fixed mesh resolution, second-order behaviour was
-  observed for the lid-driven cavity and, with `open_outlet=true`, for growth
-  in an x-periodic channel with an open upper edge. Without the outlet option,
-  the velocity converged at about first order in the open-channel case. These
-  are numerical observations for these configurations, not general
-  convergence guarantees.
+- **Phase field.** The phase field is transported by UWCDI, with the realized
+  divergence of the discrete velocity as source. Under the transport CFL
+  condition, `0 ≤ ϕ ≤ 1` holds up to round-off, and the biomass balance closes
+  to round-off (`StructurePreservingStepReport`).
+- **Step rejection.** An inadmissible step throws `InadmissibleTimeStep`
+  without modifying the state. `integrate_step_admissible!` retries such a
+  step with a halved time step, up to `max_rejections` times.
 
-Restrictions:
+### Numerical verification
 
-- Supported closures are `PirozzoliUWCDIPhaseField`, `NoRelaxation`, an active
-  viscosity, and `NoStructureExtension` or `GeometricStructureExtension`.
-  Other closures are refused.
-- The extension rate is `(1-ϕ)^m (κ₀ + β s)`, where `s` is the deviatoric
-  stretching rate. `β = extension_strain_weight` defaults to 1, an empirical
-  choice. `β = 0` recovers the geometric rate. The `safety_cutoff` reset is
-  not applied.
-- The log-tensor transport uses Koren-limited `κ = 1/3` reconstruction. The
-  unlimited reconstruction is third-order upwind-biased on uniform meshes,
-  but the limiter reduces it to first order at extrema and steep gradients,
-  so global convergence is lower wherever limiting is active. On stretched
-  meshes the operator remains conservative, but its formal accuracy is
-  reduced further.
-- `open_outlet=true` treats the upper-edge normal velocity as a momentum
-  unknown. It is implemented only for an x-periodic channel with Dirichlet
-  data for `U`, `V` and the correction potential on the upper edge. The
-  correction potential must vanish there and the tangential velocity must be
-  constant along the edge. Other configurations are refused. It is not a
-  general open-boundary condition.
+The test suite checks temporal self-convergence at fixed mesh resolution
+(`N = 16`). It requires an observed order above 1.85 in two configurations:
 
-Examples:
+- the lid-driven cavity;
+- growth in an x-periodic channel with an open upper edge, with
+  `open_outlet=true`.
 
-```bash
-julia --project=. scripts/benchmarks/run_sugiyama_lid_driven_cavity.jl --N=128 --T=20 --phase-field=uwcdi --scheme=sp
-julia --project=. scripts/benchmarks/run_biofilm_growth.jl --N=64 --T=4
-```
+Without the outlet option, the velocity converged at about first order in the
+open-channel case. These results are observations for these configurations,
+not general convergence guarantees.
 
-## Structure-preserving predictor-corrector for growth in an open channel (optional)
+### Restrictions
 
-`StructurePreservingPredictorCorrector` is a linearly implicit
-predictor-corrector for isotropic growth driven by a resource. It applies to
-an x-periodic channel with a no-slip wall at `y = 0` and an open boundary `Γ`
-at `y = 1`. On `Γ` the tangential velocity vanishes, the pressure is
-prescribed and the normal velocity is free. The scheme owns its boundary data;
-every keyword has an admissible default:
+- **Closures.** The supported closures are `PirozzoliUWCDIPhaseField`,
+  `NoRelaxation`, an active viscosity model, and `NoStructureExtension` or
+  `GeometricStructureExtension`. Other closures are refused.
+- **Extension rate.** The extension rate is `(1-ϕ)^m (κ₀ + β s)`, where `s` is
+  the deviatoric stretching rate.
+  - `β = extension_strain_weight` defaults to 1, an empirical choice.
+  - `β = 0` recovers the geometric rate.
+  - The `safety_cutoff` reset is not applied.
+- **Log-tensor transport.** The log tensor is transported with Koren-limited
+  `κ = 1/3` reconstruction.
+  - The unlimited reconstruction is third-order upwind-biased on uniform
+    meshes.
+  - The limiter reduces it to first order at extrema and steep gradients, so
+    global convergence is lower wherever limiting is active.
+  - On stretched meshes the operator remains conservative, but its formal
+    accuracy is reduced further.
+- **Open outlet.** `open_outlet=true` treats the upper-edge normal velocity as
+  a momentum unknown. It is not a general open-boundary condition. It requires
+  all of the following, and any other configuration is refused:
+  - an x-periodic channel;
+  - Dirichlet data for `U`, `V` and the correction potential on the upper
+    edge;
+  - a correction potential that vanishes on the upper edge;
+  - a tangential velocity that is constant along the upper edge.
+
+## `StructurePreservingPredictorCorrector`
+
+A linearly implicit predictor-corrector for isotropic growth driven by a
+resource. It applies to an x-periodic channel with:
+
+- a no-slip wall at `y = 0`;
+- an open boundary `Γ` at `y = 1`, on which the tangential velocity vanishes,
+  the pressure is prescribed and the normal velocity is free.
+
+The scheme owns its boundary data, and every keyword has an admissible
+default. In the example below, `metrics`, `state`, `N`, `t`, `dt` and the
+dimensionless groups are supplied by the user:
 
 ```julia
 boundary = OpenChannelBoundaryData(
@@ -172,7 +257,7 @@ models = FSIModels(
     viscosity=HarmonicPhaseViscosity(1 / Re, Λ_μ / Re),
     diffusivity=HarmonicPhaseDiffusivity(1 / Pe, Λ_D / Pe),
     elastic_stress=LinearInternalTensorStress(1 / Ca),
-    phase_field_method=PirozzoliUWCDIPhaseField(N),  # α_h = 1/h
+    phase_field_method=PirozzoliUWCDIPhaseField(N),  # α = N, i.e. α_h = 1/h
 )
 numerics = IMEXNumerics(scheme=StructurePreservingPredictorCorrector(boundary=boundary))
 context = build_imex_context(metrics, models; numerics=numerics)
@@ -182,101 +267,163 @@ report, dt_taken, rejections = integrate_step_admissible!(state, t, dt, context,
 p = diagnostic_pressure(state, t + dt_taken, context, work)
 ```
 
-Usage notes:
+### Usage
 
 - **Data forms.** Each datum is a number, a vector with one value per cell
   column, or a function `(x, t)`. Inadmissible data are refused, and inflow
   tensors are never normalized.
 - **Boundary conditions.** The two-argument `build_imex_context` derives them
   from the scheme. With the three-argument form, the boundary conditions must
-  equal `open_channel_boundary_conditions(boundary)`; any other setup is
+  equal `open_channel_boundary_conditions(boundary)`. Any other setup is
   refused, with the offending field and side named.
-- **One step.** A step takes two Courant tests: one on `u^n` before any
-  solve, one on the provisional velocity. It then takes a predictor and a
-  corrector, each with one resource solve and one coupled saddle-point solve
-  constrained by the growth rate of that stage. All solves are sparse direct.
-- **Pressure.** The stage multipliers are discarded and no pressure history
-  is kept. The pressure is `diagnostic_pressure`.
+- **One step.** A step proceeds as follows. All solves are sparse direct.
+  1. A Courant test on `uⁿ`, before any solve.
+  2. A predictor, with one resource solve and one coupled saddle-point solve
+     constrained by the growth rate of that stage.
+  3. A Courant test on the provisional velocity.
+  4. A corrector, with the same two solves as the predictor.
+- **Pressure.** The stage multipliers are discarded, and no pressure history
+  is kept. The pressure is obtained from `diagnostic_pressure`.
 - **Elastic state.** The trace-free logarithm `Ψ` is held in the workspace and
   is the authoritative elastic state. `σ = exp(Ψ)` is written at each
   accepted step.
-- **Monitoring.** `PredictorCorrectorStepReport` gives the Courant numbers,
-  `θ`, the ranges of `ϕ` and `c`, the constraint residuals, the
-  floating-point defects of the discrete balances and `r_max`.
+- **Monitoring.** `PredictorCorrectorStepReport` gives:
+  - the Courant numbers;
+  - `θ`;
+  - the ranges of `ϕ` and `c`;
+  - the constraint residuals;
+  - the floating-point defects of the discrete balances;
+  - `r_max`.
 
-Established for the verified configuration (the unit square on a uniform
-`N × N` grid with `N ≥ 3`, the closures above and `IsotropicGrowthTensor`), in
-exact arithmetic with exact linear solves, each under its own conditions:
+### Configuration gate
+
+The scheme accepts only the configuration covered by its analysis. Everything
+else is refused with an `ArgumentError`. The accepted configuration consists
+of:
+
+- **Geometry.** The unit square, periodic in `x`, on a uniform `N × N` grid
+  with `N ≥ 3`.
+- **Boundary conditions.** `open_channel_boundary_conditions(boundary)`.
+- **Closures.**
+
+  | Closure                | Accepted models                                                 |
+  |:-----------------------|:----------------------------------------------------------------|
+  | `viscosity`            | `HarmonicPhaseViscosity`, `ConstantViscosity`                   |
+  | `diffusivity`          | `HarmonicPhaseDiffusivity`, `ConstantDiffusivity`               |
+  | `elastic_stress`       | `LinearInternalTensorStress`, `NoElasticStress`                 |
+  | `growth_source`        | `SaturatingResourceGrowth` with a non-negative rate, `NoGrowth` |
+  | `resource_consumption` | `SaturatingResourceConsumption`, `NoResourceConsumption`        |
+  | `phase_field_method`   | `PirozzoliUWCDIPhaseField(α; normal_reconstruction=:standard)`  |
+
+  In addition, the configuration requires `IsotropicGrowthTensor`,
+  `NoRelaxation`, `NoCapillarity` and `NoStructureExtension`. Any body force
+  is accepted.
+
+### Established properties
+
+These properties hold for the accepted configuration, in exact arithmetic
+with exact linear solves, each under its own conditions.
 
 - **Elastic admissibility, unconditionally.** For finite `Ψⁿ` and finite stage
-  velocities, every stage `Ψ` is finite and trace-free for every `Δt`, so
-  `exp(Ψ)` is symmetric positive definite with unit determinant. No Courant
-  condition and no constraint `D u = G` is needed.
+  velocities, every stage `Ψ` is finite and trace-free for every `Δt`. Hence
+  `exp(Ψ)` is symmetric positive definite with unit determinant. Neither a
+  Courant condition nor the constraint `D u = G` is needed.
 - **Solvability for every `Δt`.** Both saddle-point systems are uniquely
   solvable whenever the indicator of the viscous operator lies in `[0, 1]`.
-- **Indicator bounds, conditionally.** If `ϕⁿ ∈ [0, 1]`, the first Courant
-  test gives `ϕ̃ ∈ [0, 1]`, and the second gives `ϕⁿ⁺¹ ∈ [0, 1]`.
-- **Resource non-negativity, under the stated assumptions.** From an admissible
-  state (`0 ≤ ϕⁿ ≤ 1`, `cⁿ ≥ 0`) with non-negative data, the consumption
-  coefficient is non-negative and `c̃ ≥ 0` for every `Δt`. If the first Courant
-  test also holds and `ũ` is finite, `cⁿ⁺¹ ≥ 0`. The corrector weight `θ`
-  exceeds `1/2` only where this is needed.
-- **Discrete balances** of the indicator, its complement, the mixture volume
-  and the resource, for every step whose stage systems are solvable.
-- **Fixed-grid second order in time, conditionally.** This includes the stress
-  and the diagnostic pressure. It requires the regularity assumptions of the
-  analysis and sufficiently small steps, on which `θ = 1/2`. The constants
-  depend on `N`.
+- **Indicator bounds, conditionally.** Suppose `ϕⁿ ∈ [0, 1]`. Then the first
+  Courant test gives `ϕ̃ ∈ [0, 1]`, and the second gives `ϕⁿ⁺¹ ∈ [0, 1]`.
+- **Resource non-negativity, under the stated assumptions.**
+  - Start from an admissible state (`0 ≤ ϕⁿ ≤ 1`, `cⁿ ≥ 0`) with non-negative
+    data. Then the consumption coefficient is non-negative, and `c̃ ≥ 0` for
+    every `Δt`.
+  - If, in addition, the first Courant test holds and `ũ` is finite, then
+    `cⁿ⁺¹ ≥ 0`.
+  - The corrector weight `θ` exceeds `1/2` only where this is needed.
+- **Discrete balances.** The indicator, its complement, the mixture volume
+  and the resource satisfy discrete balances on every step whose stage
+  systems are solvable.
+- **Fixed-grid second order in time, conditionally.** This order also covers
+  the stress and the diagnostic pressure. It requires the regularity
+  assumptions of the analysis and sufficiently small steps, on which
+  `θ = 1/2`. The constants depend on `N`.
 
-The manuscript configuration uses `α = N`, i.e. `α_h = 1/h`. The structural
-properties above hold for every `α ≥ 1`, but interior consistency requires
-`1/α = O(h)`.
+The compression parameter `α ≥ 1` of `PirozzoliUWCDIPhaseField` is `α_h`:
 
-Admissibility in floating point:
+- `α = N` (`α_h = 1/h`) is the consistent choice.
+- The structural properties above hold for every `α ≥ 1`.
+- Interior consistency requires `1/α = O(h)`.
+
+### Admissibility in floating point
 
 - **External fields.** These are initial states and fields changed since the
-  last step. They must satisfy `0 ≤ ϕ ≤ 1` and `c ≥ 0` exactly, or an
-  `ArgumentError` is raised. Elastic tensors must be symmetric positive
-  definite and unimodular to rounding.
-- **Fields produced by the scheme.** The workspace recognizes them by bitwise
-  equality. Departures from the bounds up to `1024 ε` (relative to the
-  resource scale for `c`) are attributed to rounding, accepted unmodified and
-  reported. Larger departures raise a `DomainError`, and the step is not
-  committed. The consumption coefficient must be non-negative up to the
-  matching rounding allowance.
+  last step.
+  - The indicator and the resource must satisfy `0 ≤ ϕ ≤ 1` and `c ≥ 0`
+    exactly; otherwise an `ArgumentError` is raised.
+  - Elastic tensors must be symmetric positive definite and unimodular to
+    rounding, `|det σ − 1| ≤ 64 ε ‖σ‖_F²`.
+- **Fields produced by the scheme.** The workspace recognizes these fields by
+  bitwise equality.
+  - Departures from the bounds up to `1024 ε` are attributed to rounding.
+    For `c`, this tolerance is relative to the resource scale. Such
+    departures are accepted unmodified and reported.
+  - Larger departures raise a `DomainError`, and the step is not committed.
+  - The consumption coefficient must be non-negative up to the matching
+    rounding allowance.
 - **No modification.** No field is clipped or normalized.
 
-The tests check these properties in Float64:
+### Numerical verification
+
+The tests check the following in Float64:
+
 - balance defects at rounding level;
 - bounds and positivity, including stiff backflow into empty cells;
-- error ratios of 4.000 for the state and for the pressure at `N = 3`, with a
-  reference converged to rounding.
+- temporal convergence at `N = 3` against an RK4 reference converged to
+  rounding. The observed error ratios under step halving are 4.000, for both
+  the state and the diagnostic pressure.
 
-Not established or not verified:
+### Not established or not verified
 
-- **Floating-point admissibility of σ for large `|Ψ|`.** See the remarks on
+- **Floating-point admissibility of `σ` for large `|Ψ|`.** See the remarks on
   `ε e^{2r}` above.
 - **Spatial convergence rates.** Some boundary rows of the resource diffusion
   and of the tangential viscous operator have pointwise defects of order one.
 - **Accuracy on steps with `θ > 1/2`.** These steps are first order in the
   resource.
 - **Accumulation of rounding.** It is not proved that rounding departures from
-  the bounds stay below the allowance over arbitrarily many steps. None were
-  observed in the tests.
-- **Repair of rejected steps.** It is not established whether a rejected step
-  can always be repaired by a finite number of step reductions.
-- **Other configurations.** Rectangular, anisotropic or non-uniform grids,
-  other boundary configurations and three dimensions are refused by the
-  configuration gate. The operators read all geometry from `MeshMetrics`, but
-  these cases have not been analysed.
-- **Excluded from the formulation.** Discrete energy estimates, a
-  sharp-interface limit, and relaxation of the elastic memory carried by the
-  fluid.
+  the bounds stay below the allowance over arbitrarily many steps. No such
+  departures above the allowance were observed in the tests.
+- **Repair of rejected steps.** It is not established whether a finite number
+  of step reductions can always repair a rejected step.
+- **Other configurations.** The configuration gate refuses:
+  - rectangular, anisotropic or non-uniform grids;
+  - other boundary configurations;
+  - three dimensions.
 
-### Tests
+  The operators read all geometry from `MeshMetrics`, but these cases have not
+  been analysed.
+- **Excluded from the formulation.** The formulation does not include:
+  - discrete energy estimates;
+  - a sharp-interface limit;
+  - relaxation of the elastic memory carried by the fluid.
+
+## Tests
 
 ```bash
-julia --project=. -e 'using Pkg; Pkg.instantiate(); Pkg.test()'
+julia --project=. -e 'using Pkg; Pkg.test()'
 ```
 
-The GitHub Actions workflow also runs these checks for branches and PRs.
+GitHub Actions runs the test suite on pull requests and on pushes to the main
+development branches.
+
+## References
+
+1. Jain, *J. Comput. Phys.* 469, 111529 (2022).
+   doi:10.1016/j.jcp.2022.111529
+2. Pirozzoli, Di Giorgio and Rossi, *Computers & Fluids* 301, 106768 (2025).
+3. Sugiyama, Ii, Takeuchi, Takagi and Matsumoto, *J. Comput. Phys.* 230,
+   596–627 (2011). doi:10.1016/j.jcp.2010.09.032
+4. Fattal and Kupferman, *J. Non-Newtonian Fluid Mech.* 123, 281–285 (2004).
+
+## License
+
+MIT. See `LICENSE`.
