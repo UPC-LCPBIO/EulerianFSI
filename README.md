@@ -247,6 +247,9 @@ resource. It applies to an x-periodic channel `[0, Lx] × [0, Ly]` with:
 - an open boundary `Γ` at `y = Ly`, on which the tangential velocity
   vanishes, the pressure is prescribed and the normal velocity is free.
 
+It also applies, without growth, to domains closed by moving walls (see
+[Closed domains](#closed-domains)).
+
 The scheme owns its boundary data, and every keyword has an admissible
 default. In the example below, `metrics`, `state`, the cell width `h`, `t`,
 `dt` and the dimensionless groups are supplied by the user:
@@ -323,13 +326,15 @@ The scheme accepts only the configuration covered by its analysis. Everything
 else is refused with an `ArgumentError`. The accepted configuration consists
 of:
 
-- **Geometry.** An x-periodic rectangle `[0, Lx] × [0, Ly]` on a uniform
+- **Geometry.** An x-periodic rectangle `[0, Lx] × [0, Ly]` (for a closed
+  domain, also a rectangle bounded in both directions) on a uniform
   grid of square cells, `h = Lx/Nx = Ly/Ny`, with `Nx, Ny ≥ 3`. The unit
   square with `N × N` cells is the case `Lx = Ly = 1`. Every stencil and
   boundary row is then that of the unit square with the same `h`, and the
   arguments below are cellwise or algebraic, independent of the number of
   cells.
-- **Boundary conditions.** `open_channel_boundary_conditions(boundary)`.
+- **Boundary conditions.** `open_channel_boundary_conditions(boundary)`, or
+  `closed_domain_boundary_conditions(boundary, metrics)` for a closed domain.
 - **Closures.**
 
   | Closure                | Accepted models                                                 |
@@ -345,9 +350,51 @@ of:
   `NoRelaxation`, `NoCapillarity` and `NoStructureExtension`. Any body force
   is accepted.
 
+### Closed domains
+
+`ClosedDomainBoundaryData` selects a domain bounded by impermeable walls with
+prescribed tangential velocities: a cavity `[0, Lx] × [0, Ly]`, or a channel
+periodic in `x` between walls at `y = 0` and `y = Ly`. The grid conditions of
+the gate apply unchanged.
+
+```julia
+boundary = ClosedDomainBoundaryData(
+    top_velocity=(x, t) -> 16x^2 * (1 - x)^2 * (1 - exp(-(t / 0.25)^2)),  # a smooth lid
+    resource_top=Neumann(0.0),             # each wall: Neumann(0.0) or Dirichlet(c_D)
+)
+numerics = IMEXNumerics(scheme=StructurePreservingPredictorCorrector(boundary=boundary))
+context = build_imex_context(metrics, models; numerics=numerics)   # models with NoGrowth
+```
+
+- **Operators.** The scheme uses the face-classified operators of
+  `ClassifiedBoundaryOperators`, with every boundary face a wall. The
+  unknowns are the interior normal velocities.
+- **Wall data.** Each wall velocity is a number, a vector of vertex values or
+  a function `(s, t)` of the coordinate along the wall. Each evaluation
+  samples it once, at its own time (`tⁿ` for the predictor tendencies,
+  `tⁿ⁺¹` for the provisional ones). The same samples enter the affine viscous
+  load, the convection and the velocity gradient of the log kinematics.
+- **Corners.** The values at a corner vertex do not enter the viscous
+  operator, its load or the convection. They enter only the velocity
+  gradient of the corner cell, as the mean of the two vertex values of its
+  wall face. A uniform lid speed is taken at both lid corners.
+- **Growth.** No fluid crosses the walls, so `⟨G⟩ = 0` is necessary: the gate
+  requires `NoGrowth`, and the constraint is `D u = 0`.
+- **Pressure gauge.** The pressure is fixed by `Σ_K |K| p_K = 0` in both stage
+  systems, in the compatible initialization and in `diagnostic_pressure`, by
+  bordering the systems with that constraint. Incompatible right-hand sides
+  are refused before the solve, never absorbed by the multiplier. The
+  multipliers, zero in exact arithmetic, are reported in the ledger.
+- **Time accuracy.** The fixed-grid temporal argument requires wall data
+  twice continuously differentiable in time and an exactly compatible
+  initial state. It is checked numerically against a semi-discrete reference
+  with a smooth lid. No order is claimed for a lid set impulsively into
+  motion.
+
 ### Established properties
 
-These properties hold for the accepted configuration, in exact arithmetic
+These properties hold for the accepted configurations (with the changes
+listed under [Closed domains](#closed-domains)), in exact arithmetic
 with exact linear solves, each under its own conditions.
 
 - **Elastic admissibility, unconditionally.** For finite `Ψⁿ` and finite stage
@@ -410,7 +457,16 @@ The tests check the following in Float64:
   with `k` copies of the unit square, and temporal ratios between 3.993 and
   4.000 on `6 × 3`, `3 × 4` and `3 × 5` grids. The agreement is not bitwise,
   because the factorizations of the larger systems order their operations
-  differently.
+  differently;
+- on closed domains:
+  - exact checks of the gauge, and refusal of incompatible data;
+  - plane Couette flow between walls, steady to rounding for a fluid. For an
+    elastic solid, the error in `B` against the exact `B(t)` has ratios
+    4.0015, 4.0008 and 4.0004 (16 to 128 steps);
+  - walls oscillating in time, with temporal ratios of 4.02, 4.005, 4.001
+    and 4.0003 against a semi-discrete reference (8 to 128 steps);
+  - atomic rejection and retry, and an elastic disk in a lid-driven cavity
+    (see [Growth benchmarks](#growth-benchmarks)).
 
 ### Not established or not verified
 
@@ -430,7 +486,9 @@ The tests check the following in Float64:
   of step reductions can always repair a rejected step.
 - **Other configurations.** The configuration gate refuses:
   - anisotropic or non-uniform grids;
-  - other boundary configurations;
+  - boundary configurations other than the open channel and closed domains,
+    such as partial openings, inlets or pressure boundaries on other sides;
+  - growth in a closed domain;
   - three dimensions.
 
   The operators read all geometry from `MeshMetrics`, but these cases have not
@@ -444,7 +502,7 @@ The tests check the following in Float64:
 
 `scripts/benchmarks/growth/` contains drivers, independent references and
 diagnostics for `StructurePreservingPredictorCorrector` on its verified
-configuration. It has its own environment, which adds ForwardDiff (for the
+configurations. It has its own environment, which adds ForwardDiff (for the
 manufactured solutions), SHA and TOML. The solver's `Project.toml` and
 `Manifest.toml` are not changed. From the repository root:
 
@@ -454,6 +512,7 @@ julia --project=scripts/benchmarks/growth scripts/benchmarks/growth/test/runtest
 julia --project=scripts/benchmarks/growth scripts/benchmarks/growth/run_homogeneous_expansion.jl --variant=time
 julia --project=scripts/benchmarks/growth scripts/benchmarks/growth/run_twisted_expansion.jl --phase=graded --study=smoke
 julia --project=scripts/benchmarks/growth scripts/benchmarks/growth/run_kolmogorov_strip.jl --mode=smoke
+julia --project=scripts/benchmarks/growth scripts/benchmarks/growth/run_lid_driven_cavity.jl --mode=smoke
 ```
 
 Every parameter can be overridden as `--name=value` (lists as `--grids=16,32`).
@@ -468,6 +527,7 @@ and long windows are run only on request.
 | `run_homogeneous_expansion.jl` | Material filling the channel, expanding by nutrient-driven growth, with an exact solution from a scalar ODE system | `smoke`, `space`, `time` (against a semi-discrete reference), `stiff` (`θ > 1/2`), `diffusion` (reduced nutrient control) |
 | `run_twisted_expansion.jl` | Manufactured solution: an expansion composed with a smooth, area-preserving twist, with a uniform (`--phase=uniform`) or graded (`--phase=graded`) indicator; the graded case uses the volume source | `smoke`, `time`, `stiff` |
 | `run_kolmogorov_strip.jl` | Kolmogorov-type forcing on the open strip: a pure-fluid precursor, a checkpoint, then a continuation with no solid, an elastic disk or a growing disk | `smoke`, `precursor`, `continue`, `laminar` |
+| `run_lid_driven_cavity.jl` | An elastic disk in a closed lid-driven cavity, without growth. The impulsive lid is the setting of Sugiyama et al. (2011); a smooth lid is used for temporal verification | `smoke`, `run` (`--configuration=impulsive` or `smooth`, `--solid=false` for the fluid), `temporal` (smooth lid) |
 
 Shared infrastructure (`src/`): typed parameters with command-line
 overrides, Gauss–Legendre cell and face means, initial profiles,
@@ -492,6 +552,10 @@ semi-discrete reference converged far below the errors):
   source.
 - **Kolmogorov laminar flow (`N = 16, 32, 64`).** The deviation from the
   continuous laminar profile at `t = 1` has ratios of 3.70 and 3.92.
+- **Lid-driven cavity, smooth lid (elastic disk, `N = 16`, 32–256 steps to
+  `t = 0.5`).** The ratios are 4.010, 3.987 and 3.977 for the complete state,
+  4.117, 4.057 and 4.017 for the stress `σ`, and 3.840, 3.915 and 3.957 for
+  the mean-zero diagnostic pressure.
 
 Limitations:
 
@@ -505,13 +569,32 @@ Limitations:
   regime (unsteady, periodic or chaotic).
 - **Manufactured force.** The force is sampled pointwise at the velocity
   points, as for every body force of the scheme.
-- **Grid and boundaries.** x-periodic rectangles with square cells are
-  accepted. Closed or partially open cavities, moving walls and inlets or
-  pressure boundaries on other sides are outside the verified configuration.
-  The face-classified operators of `ClassifiedBoundaryOperators` assemble and
-  verify the algebra for them, but the scheme does not use them yet.
-  Benchmarks that need them (a growing disk in a lid-driven cavity, a channel
-  obstructed by growth) are not provided.
+- **Grid and boundaries.** x-periodic rectangles with square cells, and
+  closed domains without growth, are accepted. Partial openings, inlets and
+  pressure boundaries on other sides are outside the verified configurations.
+  Benchmarks that need them (a growing disk in a partially open cavity, a
+  channel obstructed by growth) are not provided.
+- **Lid-driven cavity: elastic runs over longer times.** Runs of the elastic
+  disk to `t = 8.2` complete with exact ledgers and admissible tensors, but
+  with the impulsive lid the flow does not stay physical. From `t ≈ 3.5` the
+  kinetic energy rises far above that of the pure fluid: at `t = 8.2` it is
+  9.6 at `N = 16` and 5.0 at `N = 32`, against 0.029 and 0.033 for the fluid.
+  The growth does not depend on the time step: at `N = 16`, three maximum
+  steps (0.01, 0.0025, 0.000625) agree to three digits up to `t = 6`. The
+  pressure and the elastic stress peak in the cell at the downstream lid
+  corner. A tail of the indicator (`ϕ ≈ 0.02`) reaches that cell, where the
+  log tensor carried passively by the fluid is large (`|Ψ| ≈ 8–11`), so the
+  stress `ϕ (B − I)/Ca` is large although `ϕ` is small. With the smooth lid
+  at `N = 32` the energy stays bounded to `t = 8.2`, but the same corner
+  stress has begun to rise. The plateau of the indicator also decays
+  (`max ϕ` 0.89 at `t = 3.5` for `N = 32` with the impulsive lid). The
+  formulation has no relaxation of the memory carried by the fluid; these
+  runs are reported, not corrected.
+- **Lid-driven cavity.** No quantitative comparison with published results
+  is made. The digitized curve in `data/benchmarks` has no documented
+  provenance, and the published initialization and interface conventions
+  are not recorded in the repository. The impulsive lid is outside the
+  smoothness assumptions of the temporal argument.
 
 ## Tests
 
