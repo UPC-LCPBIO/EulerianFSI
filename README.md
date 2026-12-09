@@ -462,9 +462,14 @@ make_velocity_compatible!(state, context, workspace; t=t0)   # imposes b(t0) on 
   opening; a periodic side has none, and an inlet needs at least one opening
   elsewhere, which fixes the pressure. Its `velocity` is the inward normal
   velocity: a number, one value per face (the face means), or a function
-  `(s, t)`, averaged over each face by four-point Gauss–Legendre quadrature
-  (exact for polynomials of degree 7). The face values form the vector
-  `b(t)`; both stages solve `D u + D_P b(tⁿ⁺¹) = G`, and the new velocity
+  `(s, t)`, averaged over each face by four-point Gauss–Legendre quadrature.
+  For a function, the face values approximate the exact face means: they
+  coincide for polynomials of degree at most 7 along the face, and otherwise
+  differ by the quadrature error. The face values form the vector `b(t)`,
+  and the scheme takes them as its data: the constraint, the ledgers and the
+  balances hold for these values, and the discrete inflow equals the exact
+  inflow only up to the quadrature error. Both stages solve
+  `D u + D_P b(tⁿ⁺¹) = G`, and the new velocity
   carries `b(tⁿ⁺¹)` on the inlet faces. Every evaluation reads the inlet
   values from the velocity arrays, so the realized divergence `D u + D_P b`,
   the donors of the inflow data, both Courant tests and the ledgers use the
@@ -472,10 +477,11 @@ make_velocity_compatible!(state, context, workspace; t=t0)   # imposes b(t0) on 
   `b(tⁿ)` beyond the rounding of the time level, and
   `make_velocity_compatible!(...; t)` imposes them. A time-dependent
   velocity needs its time derivative as `acceleration` (same forms, same
-  quadrature): the diagnostic pressure gains `D_P db/dt`, which is never
-  approximated by differences. The tangential velocity on an inlet is the
-  wall-velocity data of its side and need not vanish. The inflow data are
-  those of an opening.
+  quadrature, so that its face values are exactly the derivative of the
+  quadrature values `b(t)`): the diagnostic pressure gains `D_P db/dt`,
+  which is never approximated by differences. The tangential velocity on an
+  inlet is the wall-velocity data of its side and need not vanish. The
+  inflow data are those of an opening.
 - **Wall data.** As for closed domains. The tangential velocity of a side must
   vanish at every vertex of its openings, the junctions with the walls
   included. Data that do not are refused: static data when the context is

@@ -125,14 +125,25 @@ faces are prescribed-velocity faces of the classified operators, class
   face divided by its length: a number is the mean of every face, a vector
   gives one mean per face of the inlet (in increasing coordinate along the
   side), and a callable `(s, t)` is averaged over each face by the
-  four-point Gauss-Legendre rule (exact for polynomials of degree 7 in `s`).
+  four-point Gauss-Legendre rule. For a callable the face values are
+  therefore quadrature approximations of the exact face means
+  `|f|^{-1} int_f v_in(s, t) ds`: they coincide when `v_in(., t)` is a
+  polynomial of degree at most 7 on the face, and otherwise differ by the
+  quadrature error, of order `|f|^8` times the eighth derivative in `s`.
   On the side `x = 0` the face velocity is `U = v_in`, on `x = Lx`
   `U = -v_in`, on `y = 0` `V = v_in` and on `y = Ly` `V = -v_in`. These face
-  values form the prescribed vector `b(t)` of the constraint
-  `D u + D_P b(t) = G`.
+  values (the quadrature values for a callable) form the prescribed vector
+  `b(t)` of the constraint `D u + D_P b(t) = G`. The scheme takes `b(t)` as
+  its data: the constraint, the inlet fluxes of the step report and the
+  discrete balances hold exactly for these face values, and the discrete
+  inflow `sum_f |f| v_f(t)`, with `v_f` the inward face values (`b_f` up to
+  the sign of the side), equals the exact inflow `int v_in ds` only up to
+  the quadrature error.
 - `acceleration`: the time derivative `dv_in/dt` of the velocity data, in
-  the same forms and averaged by the same rule, so that the face values are
-  exactly `db/dt` when the datum is the time derivative of `velocity`. It
+  the same forms and averaged by the same rule. The rule is linear and its
+  nodes do not depend on `t`, so when the datum is the time derivative of
+  `velocity` the face values are exactly `db/dt`, the derivative of the
+  quadrature values `b(t)` themselves (not of the exact face means). It
   enters only the diagnostic pressure, through the term `D_P db/dt`, and the
   check of the incoming state. It is required when `velocity` is a callable
   (give `0.0` for a callable that does not depend on time); it is never
