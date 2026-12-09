@@ -32,9 +32,10 @@ faces of the side inside `intervals` are open (pressure faces).
 Each datum is a number, a vector with one value per face of the opening (in
 increasing coordinate along the side), or a callable `(s, t)` of that
 coordinate, evaluated at the face centres and at the evaluation time. On the
-opening the tangential velocity vanishes and the normal velocity is free. Static data are validated on construction, vector
-lengths when the context is built, callable data at every evaluation;
-inadmissible data are refused, never modified.
+opening the tangential velocity vanishes and the normal velocity is free.
+Static data are validated on construction, vector lengths when the context is
+built, callable data at every evaluation; inadmissible data are refused, never
+modified.
 """
 struct BoundaryOpening{P,F,S,C}
     intervals::Vector{NTuple{2,Float64}}
@@ -50,49 +51,147 @@ struct BoundaryOpening{P,F,S,C}
         sigma_inflow = (xx = 1.0, yy = 1.0, xy = 0.0),
         resource_inflow = 0.0,
     )
-        list = intervals isa Tuple ? [intervals] : collect(intervals)
-        isempty(list) && throw(ArgumentError("An opening needs at least one interval (a, b)."))
-        parsed = NTuple{2,Float64}[]
-        for interval in list
-            (length(interval) == 2 && all(x -> x isa Real && isfinite(x), interval)) || throw(ArgumentError(
-                "Each interval of an opening must be a pair (a, b) of finite numbers; received $interval."
-            ))
-            a, b = Float64(interval[1]), Float64(interval[2])
-            a < b || throw(ArgumentError("An opening interval (a, b) needs a < b; received ($a, $b)."))
-            push!(parsed, (a, b))
-        end
-        sort!(parsed)
-        for k in 2:length(parsed)
-            parsed[k - 1][2] <= parsed[k][1] || throw(ArgumentError(
-                "The intervals of an opening must be disjoint; received $(parsed[k - 1]) and $(parsed[k])."
-            ))
-        end
-        (hasproperty(sigma_inflow, :xx) && hasproperty(sigma_inflow, :yy) && hasproperty(sigma_inflow, :xy)) ||
-            throw(ArgumentError("sigma_inflow must provide the components xx, yy and xy."))
-        sigma = (xx = sigma_inflow.xx, yy = sigma_inflow.yy, xy = sigma_inflow.xy)
-        for (name, data) in (
-            ("pressure", pressure),
-            ("phi_inflow", phi_inflow),
-            ("sigma_inflow.xx", sigma.xx),
-            ("sigma_inflow.yy", sigma.yy),
-            ("sigma_inflow.xy", sigma.xy),
-            ("resource_inflow", resource_inflow),
-        )
-            _validate_opening_datum_form(data, name)
-        end
-        _is_static(phi_inflow) && _check_phi_inflow(_static_values(phi_inflow))
-        _is_static(resource_inflow) && _check_nonnegative(_static_values(resource_inflow), "resource_inflow")
-        if all(_is_static, (sigma.xx, sigma.yy, sigma.xy))
-            xx, yy, xy = _static_values(sigma.xx), _static_values(sigma.yy), _static_values(sigma.xy)
-            for k in 1:max(length(xx), length(yy), length(xy))
-                _psi_inflow_value(_pick(xx, k), _pick(yy, k), _pick(xy, k))
-            end
-        end
+        parsed = _parse_opening_intervals(intervals, "An opening")
+        _validate_opening_datum_form(pressure, "pressure")
+        sigma = _validate_inflow_data(phi_inflow, sigma_inflow, resource_inflow)
         return new{typeof(pressure),typeof(phi_inflow),typeof(sigma),typeof(resource_inflow)}(
             parsed, pressure, phi_inflow, sigma, resource_inflow,
         )
     end
 end
+
+"""Sorted, disjoint intervals `(a, b)`, `a < b`, of an opening or an inlet."""
+function _parse_opening_intervals(intervals, what::AbstractString)
+    list = intervals isa Tuple ? [intervals] : collect(intervals)
+    isempty(list) && throw(ArgumentError("$what needs at least one interval (a, b)."))
+    parsed = NTuple{2,Float64}[]
+    for interval in list
+        (length(interval) == 2 && all(x -> x isa Real && isfinite(x), interval)) || throw(ArgumentError(
+            "Each interval of $(lowercase(what)) must be a pair (a, b) of finite numbers; received $interval."
+        ))
+        a, b = Float64(interval[1]), Float64(interval[2])
+        a < b || throw(ArgumentError("An interval (a, b) of $(lowercase(what)) needs a < b; received ($a, $b)."))
+        push!(parsed, (a, b))
+    end
+    sort!(parsed)
+    for k in 2:length(parsed)
+        parsed[k - 1][2] <= parsed[k][1] || throw(ArgumentError(
+            "The intervals of $(lowercase(what)) must be disjoint; received $(parsed[k - 1]) and $(parsed[k])."
+        ))
+    end
+    return parsed
+end
+
+"""
+Form and static admissibility of the inflow data of an opening or an inlet;
+returns `sigma_inflow` as a named tuple `(xx, yy, xy)`.
+"""
+function _validate_inflow_data(phi_inflow, sigma_inflow, resource_inflow)
+    (hasproperty(sigma_inflow, :xx) && hasproperty(sigma_inflow, :yy) && hasproperty(sigma_inflow, :xy)) ||
+        throw(ArgumentError("sigma_inflow must provide the components xx, yy and xy."))
+    sigma = (xx = sigma_inflow.xx, yy = sigma_inflow.yy, xy = sigma_inflow.xy)
+    for (name, data) in (
+        ("phi_inflow", phi_inflow),
+        ("sigma_inflow.xx", sigma.xx),
+        ("sigma_inflow.yy", sigma.yy),
+        ("sigma_inflow.xy", sigma.xy),
+        ("resource_inflow", resource_inflow),
+    )
+        _validate_opening_datum_form(data, name)
+    end
+    _is_static(phi_inflow) && _check_phi_inflow(_static_values(phi_inflow))
+    _is_static(resource_inflow) && _check_nonnegative(_static_values(resource_inflow), "resource_inflow")
+    if all(_is_static, (sigma.xx, sigma.yy, sigma.xy))
+        xx, yy, xy = _static_values(sigma.xx), _static_values(sigma.yy), _static_values(sigma.xy)
+        for k in 1:max(length(xx), length(yy), length(xy))
+            _psi_inflow_value(_pick(xx, k), _pick(yy, k), _pick(xy, k))
+        end
+    end
+    return sigma
+end
+
+raw"""
+    BoundaryInlet(intervals; velocity, acceleration=nothing, phi_inflow=0.0,
+                  sigma_inflow=(xx=1.0, yy=1.0, xy=0.0), resource_inflow=0.0)
+
+An inlet in a side of a [`PartiallyOpenBoundaryData`](@ref) domain: on the
+faces of the side inside `intervals` the normal velocity is prescribed (the
+faces are prescribed-velocity faces of the classified operators, class
+`:inlet`), and no pressure datum is given there.
+
+- `intervals`: as for [`BoundaryOpening`](@ref), whole faces of the side.
+- `velocity`: the inward normal velocity `v_in` (positive into the domain).
+  The normal velocity of a MAC face is its mean, the volume flux through the
+  face divided by its length: a number is the mean of every face, a vector
+  gives one mean per face of the inlet (in increasing coordinate along the
+  side), and a callable `(s, t)` is averaged over each face by the
+  four-point Gauss-Legendre rule (exact for polynomials of degree 7 in `s`).
+  On the side `x = 0` the face velocity is `U = v_in`, on `x = Lx`
+  `U = -v_in`, on `y = 0` `V = v_in` and on `y = Ly` `V = -v_in`. These face
+  values form the prescribed vector `b(t)` of the constraint
+  `D u + D_P b(t) = G`.
+- `acceleration`: the time derivative `dv_in/dt` of the velocity data, in
+  the same forms and averaged by the same rule, so that the face values are
+  exactly `db/dt` when the datum is the time derivative of `velocity`. It
+  enters only the diagnostic pressure, through the term `D_P db/dt`, and the
+  check of the incoming state. It is required when `velocity` is a callable
+  (give `0.0` for a callable that does not depend on time); it is never
+  approximated by differences of the velocity data. With a number or a
+  vector `velocity` the data are steady and `acceleration` must be `nothing`
+  or zero.
+- `phi_inflow`, `sigma_inflow`, `resource_inflow`: the inflow data, as for
+  `BoundaryOpening`, carried in where the flow enters through a face of the
+  inlet (sampled at the face centres).
+
+The tangential velocity on the inlet is the tangential wall velocity of the
+side (`left_velocity` on the side `x = 0`, and so on), sampled at the
+vertices; it need not vanish. The data are sampled at `t^n`, to check that
+the incoming state carries `b(t^n)` on the inlet faces, and at `t^{n+1}`, for
+the constraint of both stages and the face values of the new velocity.
+"""
+struct BoundaryInlet{U,A,F,S,C}
+    intervals::Vector{NTuple{2,Float64}}
+    velocity::U
+    acceleration::A
+    phi_inflow::F
+    sigma_inflow::S
+    resource_inflow::C
+
+    function BoundaryInlet(
+        intervals;
+        velocity,
+        acceleration = nothing,
+        phi_inflow = 0.0,
+        sigma_inflow = (xx = 1.0, yy = 1.0, xy = 0.0),
+        resource_inflow = 0.0,
+    )
+        parsed = _parse_opening_intervals(intervals, "An inlet")
+        _validate_opening_datum_form(velocity, "velocity")
+        if _is_static(velocity)
+            (acceleration === nothing || (_is_static(acceleration) && all(iszero, _static_values(acceleration)))) ||
+                throw(ArgumentError(
+                    "A number or vector inlet velocity is steady; its acceleration must be nothing or zero."
+                ))
+            acceleration = 0.0
+        else
+            acceleration === nothing && throw(ArgumentError(
+                "A callable inlet velocity needs its time derivative as acceleration (a number, vector or " *
+                "callable (s, t); 0.0 for data that do not depend on time). It is not approximated."
+            ))
+            _validate_opening_datum_form(acceleration, "acceleration")
+        end
+        sigma = _validate_inflow_data(phi_inflow, sigma_inflow, resource_inflow)
+        return new{typeof(velocity),typeof(acceleration),typeof(phi_inflow),typeof(sigma),typeof(resource_inflow)}(
+            parsed, velocity, acceleration, phi_inflow, sigma, resource_inflow,
+        )
+    end
+end
+
+const _OpeningData = Union{BoundaryOpening,BoundaryInlet}
+
+"""Class of the faces of an opening (`:pressure`) or an inlet (`:inlet`)."""
+_opening_class(::BoundaryOpening) = :pressure
+_opening_class(::BoundaryInlet) = :inlet
 
 function _validate_opening_datum_form(data, name::AbstractString)
     if data isa Number
@@ -119,16 +218,23 @@ raw"""
 Boundary data of a partially open domain for
 `StructurePreservingPredictorCorrector`: a cavity `[0, Lx] x [0, Ly]` bounded in
 both directions, or a channel periodic in `x` between the sides `y = 0` and
-`y = Ly`, whose boundary consists of walls and of openings. A cavity may have
-openings in any side (a channel driven by the pressure difference between
-openings in the sides `x = 0` and `x = Lx`, for example); a periodic channel
-only in its bottom and top sides.
+`y = Ly`, whose boundary consists of walls, openings and inlets. A cavity may
+have openings and inlets in any side (a channel driven by the pressure
+difference between openings in the sides `x = 0` and `x = Lx`, or by an inlet
+in the side `x = 0` with an opening in the side `x = Lx`, for example); a
+periodic channel only in its bottom and top sides.
 
 - `bottom_opening`, `top_opening`, `left_opening`, `right_opening`: a
-  [`BoundaryOpening`](@ref) or `nothing`. At least one opening is required; a
-  domain without openings is a `ClosedDomainBoundaryData` domain. The faces of an opening are pressure
-  faces: the normal velocity is free, the tangential velocity vanishes, and
-  the pressure datum and the inflow data of the opening apply.
+  [`BoundaryOpening`](@ref), a [`BoundaryInlet`](@ref) or `nothing`, at most
+  one per side. At least one `BoundaryOpening` is required: a domain without
+  openings is a `ClosedDomainBoundaryData` domain, and a domain whose only
+  openings are inlets is not supported (its pressure would need a gauge and
+  its inflow a compatibility condition with the growth). The faces of an
+  opening are pressure faces: the normal velocity is free, the tangential
+  velocity vanishes, and the pressure datum and the inflow data of the
+  opening apply. The faces of an inlet carry the prescribed normal velocity
+  `b(t)` and the inflow data of the inlet; the constraint of every stage is
+  `D u + D_P b(t) = G`.
 - `bottom_velocity`, `top_velocity`, `left_velocity`, `right_velocity`:
   tangential velocity of the walls, as in `ClosedDomainBoundaryData` (a
   number, one value per vertex of the side, or a callable `(s, t)`). On a
@@ -142,17 +248,22 @@ only in its bottom and top sides.
 - `resource_source`: prescribed volume source `S_c >= 0`, as in
   `OpenChannelBoundaryData`.
 
-Growth is admitted: with an opening the constraint `D u = G` is solvable for
-every growth field, the net outflow through the openings equals the integral
-of `G` at every stage, and the pressure needs no gauge. Inflow through part of
-an opening is admitted and carries the inflow data of the opening.
+Growth is admitted: with an opening the constraint `D u + D_P b = G` is
+solvable for every growth field and every inlet velocity, the net outflow
+through the openings and inlets equals the integral of `G` at every stage,
+and the pressure needs no gauge. Inflow through part of an opening is
+admitted and carries the inflow data of the opening.
 
 Sampling. Each evaluation samples every datum once, at its own time: the wall
 velocities enter the affine viscous load, the convection and the velocity
 gradient (see `ClosedDomainBoundaryData`); the opening data enter the donors
 of the transport (indicator, log tensor and resource) and the traction load
 of the pressure faces. The predictor evaluation uses the data at `t^n` and the
-provisional evaluation those at `t^{n+1}`.
+provisional evaluation those at `t^{n+1}`. The inlet velocity is sampled at
+`t^n` (check of the incoming state) and at `t^{n+1}` (constraint of both
+stages); the evaluations read the inlet face values from the velocity arrays,
+so the realized divergence `D u + D_P b`, the donors, the Courant numbers and
+the ledgers of an evaluation all use the face values of its velocity.
 
 Junctions and corners. A vertex between a wall face and an opening face of
 the same side is an ordinary vertex of that side, with zero tangential
@@ -193,13 +304,18 @@ struct PartiallyOpenBoundaryData{OB,OT,OL,OR,B,T,L,R,CB,CT,CL,CR,S} <: Classifie
         openings = (("bottom_opening", bottom_opening), ("top_opening", top_opening),
                     ("left_opening", left_opening), ("right_opening", right_opening))
         for (name, opening) in openings
-            (opening === nothing || opening isa BoundaryOpening) || throw(ArgumentError(
-                "$name must be a BoundaryOpening or nothing."
+            (opening === nothing || opening isa _OpeningData) || throw(ArgumentError(
+                "$name must be a BoundaryOpening, a BoundaryInlet or nothing."
             ))
         end
         all(o -> o[2] === nothing, openings) && throw(ArgumentError(
             "PartiallyOpenBoundaryData needs at least one opening; a domain bounded by walls only is a " *
             "ClosedDomainBoundaryData domain."
+        ))
+        any(o -> o[2] isa BoundaryOpening, openings) || throw(ArgumentError(
+            "PartiallyOpenBoundaryData needs at least one BoundaryOpening (pressure faces): with inlets as " *
+            "the only openings the pressure would need a gauge and the inlet flux a compatibility condition " *
+            "with the growth, which is not supported."
         ))
         for (name, data) in (
             ("bottom_velocity", bottom_velocity),
@@ -242,7 +358,7 @@ Faces of a side (indices along the side, increasing) inside the intervals of
 `opening`. Every interval endpoint must coincide with a grid line `lines[k]`
 up to `64 eps` times the length of the side.
 """
-function _opening_faces(opening::BoundaryOpening, lines::Vector{Float64}, side::AbstractString)
+function _opening_faces(opening::_OpeningData, lines::Vector{Float64}, side::AbstractString)
     length_side = lines[end]
     tolerance = 64 * eps(Float64) * length_side
     faces = Int[]
@@ -271,7 +387,11 @@ opening carries the entries of `closed_domain_boundary_conditions`. A side
 with an opening carries `Dirichlet(nothing)` for the tangential velocity,
 `AdvectiveOutflow(nothing)` for the normal velocity, the indicator, the
 structural tensor and the resource, and `Dirichlet(nothing)` for the
-`correction` entry. A `nothing` datum marks a value owned by `boundary`: the
+`correction` entry. A side with an inlet carries `Dirichlet(nothing)` for
+both velocity components (the prescribed normal velocity and the tangential
+wall velocity), `AdvectiveOutflow(nothing)` for the indicator, the structural
+tensor and the resource, and `Neumann(0.0)` for the `correction` entry (no
+pressure datum). A `nothing` datum marks a value owned by `boundary`: the
 scheme samples it, face by face, at every evaluation, and any other code path
 that tries to evaluate it raises an error instead of using a stale value. A
 periodic direction is `Periodic()` for every field.
@@ -281,12 +401,13 @@ function partially_open_boundary_conditions(boundary::PartiallyOpenBoundaryData,
     tangential = Dirichlet(nothing)
     zero_flux = Neumann(0.0)
     open = AdvectiveOutflow(nothing)
-    opened = (bottom = boundary.bottom_opening !== nothing, top = boundary.top_opening !== nothing,
-              left = boundary.left_opening !== nothing, right = boundary.right_opening !== nothing)
-    normal(side) = getfield(opened, side) ? open : wall_normal
-    scalar(side) = getfield(opened, side) ? open : zero_flux
-    correction(side) = getfield(opened, side) ? Dirichlet(nothing) : zero_flux
-    resource(side, bc) = getfield(opened, side) ? open : bc isa Dirichlet ? Dirichlet(nothing) : zero_flux
+    openings = _classified_openings(boundary)
+    opened(side) = getfield(openings, side) !== nothing
+    inlet(side) = getfield(openings, side) isa BoundaryInlet
+    normal(side) = inlet(side) ? Dirichlet(nothing) : opened(side) ? open : wall_normal
+    scalar(side) = opened(side) ? open : zero_flux
+    correction(side) = (opened(side) && !inlet(side)) ? Dirichlet(nothing) : zero_flux
+    resource(side, bc) = opened(side) ? open : bc isa Dirichlet ? Dirichlet(nothing) : zero_flux
     if metrics.periodic_x
         px = Periodic()
         U = BoundaryConditionSetup(px, px, tangential, tangential)
@@ -316,9 +437,9 @@ _predictor_corrector_boundary_conditions(boundary::PartiallyOpenBoundaryData, me
 function _validate_partially_open_geometry(metrics::MeshMetrics)
     refuse(reason) = throw(ArgumentError(
         "$_PC_NAME with PartiallyOpenBoundaryData: $reason The verified partially open configurations are a " *
-        "cavity [0, Lx] x [0, Ly] bounded by walls with openings in any side, and a channel periodic in x " *
-        "with openings in the sides y = 0 and y = Ly, on a uniform grid of square cells (Lx/Nx = Ly/Ny) " *
-        "with Nx, Ny >= 3; other configurations are not verified."
+        "cavity [0, Lx] x [0, Ly] bounded by walls with openings and inlets in any side, and a channel " *
+        "periodic in x with openings and inlets in the sides y = 0 and y = Ly, on a uniform grid of square " *
+        "cells (Lx/Nx = Ly/Ny) with Nx, Ny >= 3; other configurations are not verified."
     ))
     metrics.periodic_y && refuse("the grid must be bounded in y.")
     Nx, Ny = metrics.Nx, metrics.Ny
@@ -345,10 +466,11 @@ function _opening_vertices(faces::Vector{Int}, n::Int, periodic::Bool)
 end
 
 """
-Static data must fit the grid: the openings consist of whole faces of their
-side, vector data of an opening have one value per face of the opening, wall
-velocities and Dirichlet data as in a closed domain, and a static wall
-velocity of a side with an opening vanishes at the vertices of the opening.
+Static data must fit the grid: the openings and inlets consist of whole faces
+of their side, vector data of an opening or an inlet have one value per face,
+wall velocities and Dirichlet data as in a closed domain, and a static wall
+velocity of a side with an opening (pressure faces) vanishes at the vertices
+of the opening. The tangential velocity of an inlet is free.
 """
 function _validate_partially_open_data(boundary::PartiallyOpenBoundaryData, metrics::MeshMetrics)
     Nx, Ny = metrics.Nx, metrics.Ny
@@ -389,8 +511,11 @@ function _validate_partially_open_data(boundary::PartiallyOpenBoundaryData, metr
         ))
         open_faces = _opening_faces(opening, getfield(lines, side), "$side")
         n_open = length(open_faces)
+        specific = opening isa BoundaryInlet ?
+            (("velocity", opening.velocity), ("acceleration", opening.acceleration)) :
+            (("pressure", opening.pressure),)
         for (name, data) in (
-            ("pressure", opening.pressure), ("phi_inflow", opening.phi_inflow),
+            specific..., ("phi_inflow", opening.phi_inflow),
             ("sigma_inflow.xx", opening.sigma_inflow.xx), ("sigma_inflow.yy", opening.sigma_inflow.yy),
             ("sigma_inflow.xy", opening.sigma_inflow.xy), ("resource_inflow", opening.resource_inflow),
         )
@@ -398,6 +523,7 @@ function _validate_partially_open_data(boundary::PartiallyOpenBoundaryData, metr
                 "$(side)_opening.$name must have one value per face of the opening ($n_open)."
             ))
         end
+        opening isa BoundaryInlet && continue
         datum = getfield(velocities, side)
         if _is_static(datum)
             values = _static_values(datum)
@@ -483,12 +609,14 @@ function _classified_opening_samples(boundary::PartiallyOpenBoundaryData, ops::C
     y_centres = _cell_centres(_grid_lines(metrics.dy_c))
     function side_samples(side::Symbol, opening)
         opening === nothing && return nothing
-        faces = findall(==(:pressure), getproperty(ops.geometry, side))
+        kind = opening isa BoundaryInlet ? :inlet : :pressure
+        faces = findall(==(kind), getproperty(ops.geometry, side))
         along = side in (:bottom, :top)
         x = (along ? x_centres : y_centres)[faces]
         n_side = along ? Nx : Ny
         name = "$(side)_opening"
-        pressure = _evaluate_opening_datum(opening.pressure, x, t, "$name.pressure")
+        pressure = kind === :pressure ? _evaluate_opening_datum(opening.pressure, x, t, "$name.pressure") :
+                   zeros(Float64, length(x))
         phi = _check_phi_inflow(_evaluate_opening_datum(opening.phi_inflow, x, t, "$name.phi_inflow"))
         sxx = _evaluate_opening_datum(opening.sigma_inflow.xx, x, t, "$name.sigma_inflow.xx")
         syy = _evaluate_opening_datum(opening.sigma_inflow.yy, x, t, "$name.sigma_inflow.yy")
@@ -502,6 +630,7 @@ function _classified_opening_samples(boundary::PartiallyOpenBoundaryData, ops::C
                                       "$name.resource_inflow")
         on_side(values) = (full = zeros(Float64, n_side); full[faces] .= values; full)
         return (
+            kind = kind,
             faces = faces,
             pressure = pressure,
             phi = phi,
@@ -535,8 +664,77 @@ function _classified_opening_samples(boundary::PartiallyOpenBoundaryData, ops::C
         samples = getfield(sides, side)
         samples === nothing || push!(inflow, side => samples.resource_side)
     end
+    inlets = any(side -> getfield(sides, side) !== nothing && getfield(sides, side).kind === :inlet,
+                 (:bottom, :top, :left, :right))
     return (bottom = sides.bottom, top = sides.top, left = sides.left, right = sides.right, pressure = pressure,
-            resource_inflow = NamedTuple(inflow))
+            resource_inflow = NamedTuple(inflow), inlets = inlets)
+end
+
+# The four-point Gauss-Legendre rule on [-1, 1].
+const _GAUSS_LEGENDRE_4 = (
+    nodes = (-0.8611363115940526, -0.3399810435848563, 0.3399810435848563, 0.8611363115940526),
+    weights = (0.34785484513745385, 0.6521451548625461, 0.6521451548625461, 0.34785484513745385),
+)
+
+"""
+Face means at time `t` of an inlet datum over the faces `faces` of a side
+with grid lines `lines`: a number on every face, a vector as given (one value
+per face of the inlet), a callable `(s, t)` averaged over each face by the
+four-point Gauss-Legendre rule.
+"""
+function _inlet_face_means(data, lines::Vector{Float64}, faces::Vector{Int}, t::Float64, name::AbstractString)
+    n = length(faces)
+    values = if data isa Number
+        fill(Float64(data), n)
+    elseif data isa AbstractVector
+        length(data) == n || throw(DimensionMismatch("$name must have one value per face of the inlet ($n)."))
+        Float64.(data)
+    else
+        applicable(data, lines[1], t) || throw(ArgumentError("$name must be callable as $name(s, t)."))
+        rule = _GAUSS_LEGENDRE_4
+        means = zeros(Float64, n)
+        for (k, f) in enumerate(faces)
+            centre, half = 0.5 * (lines[f] + lines[f + 1]), 0.5 * (lines[f + 1] - lines[f])
+            total = 0.0
+            for m in 1:4
+                total += rule.weights[m] * Float64(data(centre + half * rule.nodes[m], t))
+            end
+            means[k] = 0.5 * total
+        end
+        means
+    end
+    all(isfinite, values) || throw(ArgumentError("$name must be finite at t = $t."))
+    return values
+end
+
+"""
+The prescribed normal velocities of a partially open domain at time `t`
+(`field = :velocity`, the vector `b(t)`) or their time derivatives
+(`field = :acceleration`, `db/dt`), in the order of the prescribed faces of
+the classified operators: the face values `U` or `V` of the inlet faces
+(`v_in` on the sides `x = 0` and `y = 0`, `-v_in` on the sides `x = Lx` and
+`y = Ly`) and zero on the walls. `nothing` for a domain without inlets.
+"""
+function _classified_inlet_data(boundary::PartiallyOpenBoundaryData, ops::ClassifiedMACOperators,
+                                metrics::MeshMetrics, t::Float64, field::Symbol)
+    openings = _classified_openings(boundary)
+    any(side -> getfield(openings, side) isa BoundaryInlet, (:bottom, :top, :left, :right)) || return nothing
+    Nx, Ny = metrics.Nx, metrics.Ny
+    b = zeros(Float64, ops.nprescribed)
+    for side in (:bottom, :top, :left, :right)
+        inlet = getfield(openings, side)
+        inlet isa BoundaryInlet || continue
+        lines = _grid_lines(side in (:bottom, :top) ? metrics.dx_c : metrics.dy_c)
+        faces = findall(==(:inlet), getproperty(ops.geometry, side))
+        values = _inlet_face_means(getfield(inlet, field), lines, faces, t, "$(side)_opening.$field")
+        inward = side in (:bottom, :left)
+        for (k, f) in enumerate(faces)
+            index = side === :left ? ops.xprescribed[1, f] : side === :right ? ops.xprescribed[Nx + 1, f] :
+                    side === :bottom ? ops.yprescribed[f, 1] : ops.yprescribed[f, Ny + 1]
+            b[index] = inward ? values[k] : -values[k]
+        end
+    end
+    return b
 end
 
 # ==============================================================================
@@ -551,13 +749,20 @@ function _validate_predictor_corrector_state(::PartiallyOpenBoundaryData, state:
     (all(isfinite, state.U) && all(isfinite, state.V)) || throw(ArgumentError(
         "state.U and state.V must be finite."
     ))
+    # Wall faces carry zero normal velocity; the inlet faces carry the inlet
+    # data, which are checked against the time of the step or evaluation.
+    g = ops.geometry
     for j in axes(ops.xprescribed, 2), i in axes(ops.xprescribed, 1)
-        (ops.xprescribed[i, j] > 0 && !iszero(state.U[i, j])) && throw(ArgumentError(
+        ops.xprescribed[i, j] > 0 || continue
+        (i == 1 ? g.left[j] : g.right[j]) === :wall || continue
+        iszero(state.U[i, j]) || throw(ArgumentError(
             "$_PC_NAME: the normal velocity of the wall face state.U[$i, $j] must vanish."
         ))
     end
     for j in axes(ops.yprescribed, 2), i in axes(ops.yprescribed, 1)
-        (ops.yprescribed[i, j] > 0 && !iszero(state.V[i, j])) && throw(ArgumentError(
+        ops.yprescribed[i, j] > 0 || continue
+        (j == 1 ? g.bottom[i] : g.top[i]) === :wall || continue
+        iszero(state.V[i, j]) || throw(ArgumentError(
             "$_PC_NAME: the normal velocity of the wall face state.V[$i, $j] must vanish."
         ))
     end

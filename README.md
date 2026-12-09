@@ -249,9 +249,9 @@ resource. It applies to an x-periodic channel `[0, Lx] × [0, Ly]` with:
 
 It also applies, without growth, to domains closed by moving walls (see
 [Closed domains](#closed-domains)), and, with growth, to domains bounded by
-walls with openings, among them a channel driven by the pressure difference
-between an inlet and an outlet (see
-[Partially open domains](#partially-open-domains)).
+walls with openings and velocity inlets, among them a channel driven by the
+pressure difference between an inlet and an outlet, or fed by a prescribed
+inflow (see [Partially open domains](#partially-open-domains)).
 
 The scheme owns its boundary data, and every keyword has an admissible
 default. In the example below, `metrics`, `state`, the cell width `h`, `t`,
@@ -402,8 +402,9 @@ context = build_imex_context(metrics, models; numerics=numerics)   # models with
 prescribed tangential velocities and openings in any of its sides, or an
 x-periodic channel with openings in its bottom and top sides. On the faces of
 an opening the tangential velocity vanishes, the normal velocity is free and a
-pressure datum is prescribed. The grid conditions of the gate apply
-unchanged, and growth is admitted.
+pressure datum is prescribed. A side may instead contain an inlet, on whose
+faces the normal velocity is prescribed (see **Inlets** below). The grid
+conditions of the gate apply unchanged, and growth is admitted.
 
 ```julia
 aperture = BoundaryOpening((0.375, 0.625);   # whole faces of the side y = 0
@@ -423,10 +424,24 @@ an outlet over the whole height of the sides `x = 0` and `x = 4`:
 
 ```julia
 boundary = PartiallyOpenBoundaryData(
-    left_opening=BoundaryOpening((0.0, 1.0); pressure=2.4, resource_inflow=1.0),   # inlet
+    left_opening=BoundaryOpening((0.0, 1.0); pressure=2.4, resource_inflow=1.0),   # inlet (pressure datum)
     right_opening=BoundaryOpening((0.0, 1.0); pressure=0.0, resource_inflow=1.0),  # outlet (backflow data)
     resource_left=Dirichlet(1.0),
 )
+```
+
+The same channel fed by a prescribed, here pulsating, inflow:
+
+```julia
+inflow(y, t) = 6y * (1 - y) * (1 + 0.5sin(5t))          # inward normal velocity
+inflow_rate(y, t) = 6y * (1 - y) * 2.5cos(5t)            # its time derivative
+boundary = PartiallyOpenBoundaryData(
+    left_opening=BoundaryInlet((0.0, 1.0); velocity=inflow, acceleration=inflow_rate,
+                               phi_inflow=0.0, resource_inflow=1.0),
+    right_opening=BoundaryOpening((0.0, 1.0); pressure=0.0, resource_inflow=1.0),
+    resource_left=Dirichlet(1.0),
+)
+make_velocity_compatible!(state, context, workspace; t=t0)   # imposes b(t0) on the inlet
 ```
 
 - **Openings.** An opening is one interval, or several disjoint intervals, of
@@ -441,6 +456,24 @@ boundary = PartiallyOpenBoundaryData(
   upwind donors of the transport and of the resource operator; an outflow
   face uses the interior value. An inlet and an outlet may both carry
   inflow and outflow on different faces at the same time.
+- **Inlets.** A `BoundaryInlet` covers whole faces of a side, like an
+  opening; a periodic side has none, and an inlet needs at least one opening
+  elsewhere, which fixes the pressure. Its `velocity` is the inward normal
+  velocity: a number, one value per face (the face means), or a function
+  `(s, t)`, averaged over each face by four-point Gauss–Legendre quadrature
+  (exact for polynomials of degree 7). The face values form the vector
+  `b(t)`; both stages solve `D u + D_P b(tⁿ⁺¹) = G`, and the new velocity
+  carries `b(tⁿ⁺¹)` on the inlet faces. Every evaluation reads the inlet
+  values from the velocity arrays, so the realized divergence `D u + D_P b`,
+  the donors of the inflow data, both Courant tests and the ledgers use the
+  same face values. A step refuses a velocity whose inlet values differ from
+  `b(tⁿ)` beyond the rounding of the time level, and
+  `make_velocity_compatible!(...; t)` imposes them. A time-dependent
+  velocity needs its time derivative as `acceleration` (same forms, same
+  quadrature): the diagnostic pressure gains `D_P db/dt`, which is never
+  approximated by differences. The tangential velocity on an inlet is the
+  wall-velocity data of its side and need not vanish. The inflow data are
+  those of an opening.
 - **Wall data.** As for closed domains. The tangential velocity of a side must
   vanish at every vertex of its openings, the junctions with the walls
   included. Data that do not are refused: static data when the context is
@@ -470,7 +503,7 @@ boundary = PartiallyOpenBoundaryData(
   diffusive transfers of a Dirichlet side are split into its wall faces
   (`resource_diffusive_wall`) and its opening faces
   (`resource_diffusive_outlet`).
-- **Time accuracy.** As for closed domains, with opening data twice
+- **Time accuracy.** As for closed domains, with opening and inlet data twice
   continuously differentiable in time. A change of sign of the velocity of an
   opening face changes the donors on that face. The tendencies stay Lipschitz
   across it, and the argument admits finitely many such events. Sign changes
@@ -593,7 +626,33 @@ The tests check the following in Float64:
     the pressure data, and atomic rejection;
   - temporal ratios between 3.98 and 3.995 for the state, the reconstructed
     tensor, the elastic stress and the diagnostic pressure on an `8 × 4`
-    channel with growth and a moving wall (8 to 32 steps).
+    channel with growth and a moving wall (8 to 32 steps);
+- with velocity inlets:
+  - the face means, signs and time derivatives of the prescribed vector, the
+    samples of one step, and the refusal of data and configurations;
+  - in rational arithmetic: rank, solvability of `D u = G − D_P b` and the
+    divergence theorem with inlet faces (an inlet and an opening sharing a
+    corner included), and the discrete Poiseuille flow with a prescribed
+    inlet as an exact steady solution of `L u + ℓ(b) + E_Γ = H p`,
+    `D u + D_P b = 0`;
+  - the viscous rows next to an inlet with nonzero tangential velocity
+    against their literal formulas, and the donors of the inflow data;
+  - the Poiseuille control at `Ny = 8, 16, 32` with the discrete profile
+    prescribed at the inlet: steady to `1.4·10⁻¹²`, pressure `2νA(Lx − x)`
+    to `1.6·10⁻¹²`; the face means of `6y(1 − y)` carry the flux 1 exactly;
+  - the diagnostic pressure against the differentiated constraint, with
+    `dG/dt` and `db/dt` by central differences: residual `3.6·10⁻⁷` at
+    `δ = 10⁻⁴` against an inlet term of 8.6, decreasing as `δ²`;
+  - balances with a pulsating inlet and backflow through part of the outlet
+    (defects ≤ `6.1·10⁻¹⁵`), an inlet in the bottom side of a periodic
+    channel, a shift of the pressure datum, and atomic rejection in both
+    stages with time-dependent data;
+  - a domain with an inlet in its bottom side and its transposed image, with
+    the inlet in the side `x = 0`, over ten steps with rejections;
+  - temporal ratios of 4.010 and 4.005 for the state and 3.998 and 3.999 for
+    the diagnostic pressure on an `8 × 4` channel with a pulsating inlet,
+    growth, time-dependent outlet pressure and a moving wall (8 to 32 steps),
+    along a trajectory with no sign or limiter-branch changes.
 
 ### Not established or not verified
 
@@ -614,8 +673,7 @@ The tests check the following in Float64:
 - **Other configurations.** The configuration gate refuses:
   - anisotropic or non-uniform grids;
   - boundary configurations other than the open channel, closed domains and
-    partially open domains, such as inlets with a prescribed velocity, or
-    openings in a periodic side;
+    partially open domains, such as openings or inlets in a periodic side;
   - growth in a closed domain;
   - three dimensions.
 
@@ -728,8 +786,8 @@ Limitations:
 - **Grid and boundaries.** The verified configurations use square cells.
   They are x-periodic rectangles, closed domains without growth, and
   partially open domains (cavities with openings in any side, x-periodic
-  channels with openings in the bottom and top sides). Inlets with a
-  prescribed velocity are not; the channel driver is pressure-driven only.
+  channels with openings in the bottom and top sides), with or without
+  velocity inlets. The channel driver is pressure-driven only.
 - **Channel obstruction.** Only smoke runs (`Ny = 16` to `t = 0.5`,
   `Ny = 32` to `t = 0.25`) have been made. The model is a diffuse one-domain
   model, not a contact model: a run stops when the gap between the colonies

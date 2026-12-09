@@ -520,7 +520,11 @@ Partially open domains. With `boundary::PartiallyOpenBoundaryData` the domain
 is a cavity as above whose sides may contain openings, or an x-periodic
 channel whose bottom and top sides may (`BoundaryOpening`): runs of whole
 faces on which the tangential velocity vanishes, the normal velocity is free
-and a pressure datum and inflow data are prescribed. The boundary conditions must be
+and a pressure datum and inflow data are prescribed. A side of a cavity, or
+the bottom or top side of the channel, may instead contain an inlet
+(`BoundaryInlet`), runs of whole faces with a prescribed, possibly
+time-dependent normal velocity; at least one opening is then still required.
+The boundary conditions must be
 `partially_open_boundary_conditions(boundary, metrics)`. The unknowns are the
 interior normal velocities and those of the opening faces. `E` carries the
 affine viscous load of the wall velocities and, on each opening face, the
@@ -547,12 +551,25 @@ changes:
   of its openings, junctions with walls included; nonvanishing data are
   refused at the evaluation that samples them. With this, the convection does
   not depend on the tangential wall data.
-- Time accuracy. As for closed domains, with the opening data twice
+- Inlets. The face values of an inlet form the vector `b(t)` of the
+  prescribed faces. Both stage constraints read
+  `D u + D_P b(t^{n+1}) = G`, and the new velocity carries `b(t^{n+1})` on
+  the inlet faces. The evaluations read the inlet face values from the
+  velocity arrays, so the realized divergence `D u + D_P b` (in the indicator
+  and log-tensor tendencies), the donors of the inflow data, the affine
+  viscous load of `b`, both Courant tests and the ledgers use the face values
+  of the velocity of that evaluation. A step refuses a velocity whose inlet
+  values differ from `b(t^n)` by more than the rounding of the time level.
+  The diagnostic pressure adds `D_P db/dt`, with `db/dt` from the
+  `acceleration` datum of the inlet, never from differences of the velocity
+  data.
+- Time accuracy. As for closed domains, with the opening and inlet data twice
   continuously differentiable in time. A change of sign of the normal
   velocity of an opening face changes the donors on that face; the tendencies
   remain Lipschitz across it, and the argument admits finitely many such
   events on the trajectory. It is checked numerically against a semi-discrete
-  reference with growth, a smooth lid and an aperture.
+  reference with growth, a smooth lid and an aperture, and with a
+  time-dependent inlet.
 
 Verified configuration. With `OpenChannelBoundaryData` the scheme is
 accepted only on an x-periodic rectangle `[0, Lx] x [0, Ly]`, with `Gamma_0`
@@ -1013,6 +1030,18 @@ _pc_velocity_arrays!(U, V, ops::OpenChannelMACOperators, u) = open_channel_veloc
 """Pressure of `D H p = rhs` for the open channel, where `D H` is invertible."""
 _pc_pressure_solve(ops::OpenChannelMACOperators, rhs, acceleration, other) = lu(sparse(ops.D * ops.H)) \ rhs
 
+# Inlets: prescribed-velocity faces with nonzero normal velocity. A
+# configuration with inlets returns the vector `b(t)` of the prescribed
+# faces and its time derivative; the constraint of a stage at `t` is then
+# `D u + D_P b(t) = G`, the new velocity carries `b(t)` on the prescribed
+# faces, and the diagnostic pressure gains `D_P db/dt`. Without inlets these
+# return `nothing` and the scheme is unchanged.
+_pc_inlet_velocity(::PredictorCorrectorBoundaryData, context::IMEXContext, t::Float64) = nothing
+_pc_inlet_acceleration(::PredictorCorrectorBoundaryData, context::IMEXContext, t::Float64) = nothing
+_pc_check_inlet_state(::PredictorCorrectorBoundaryData, U, V, t::Float64, context::IMEXContext) = nothing
+_pc_constraint(G, ops, ::Nothing) = G
+_pc_velocity_arrays!(U, V, ops, u, ::Nothing) = _pc_velocity_arrays!(U, V, ops, u)
+
 """
 Weights `(theta, 1 - theta)` of the resource corrector: `theta = 1/2` if
 `dt lambda <= 2`, otherwise `theta = 1 - 1/(dt lambda)`. The explicit weight
@@ -1247,6 +1276,7 @@ function _integrate_step_predictor_corrector!(
 
     _validate_predictor_corrector_state(state, context)
     _pc_check_incoming_fields(state, pc)
+    _pc_check_inlet_state(boundary, state.U, state.V, t, context)
     psi_p_n, psi_q_n, reconstructed = _pc_current_psi(pc, state)
 
     # First Courant test, before any evaluation or solve.
@@ -1280,10 +1310,12 @@ function _integrate_step_predictor_corrector!(
     nu_t = zeros(Float64, Nx, Ny)
     viscosity_field!(nu_t, context.models.viscosity, phi_t, metrics)
     L_t = _pc_viscous_operator(ops, nu_t)
-    u_t, gauge_t = _pc_saddle_solve(ops, L_t, dt, dt, Fn.u .+ dt .* Fn.E, G_t)
+    # Inlet velocities at t^{n+1}, for the constraint of both stages.
+    b_1 = _pc_inlet_velocity(boundary, context, t + dt)
+    u_t, gauge_t = _pc_saddle_solve(ops, L_t, dt, dt, Fn.u .+ dt .* Fn.E, _pc_constraint(G_t, ops, b_1))
     U_t = zeros(Float64, Nx + 1, Ny)
     V_t = zeros(Float64, Nx, Ny + 1)
-    _pc_velocity_arrays!(U_t, V_t, ops, u_t)
+    _pc_velocity_arrays!(U_t, V_t, ops, u_t, b_1)
 
     # Second Courant test, after the predictor; nothing has been committed.
     all(isfinite, u_t) || throw(InadmissibleTimeStep(
@@ -1311,10 +1343,11 @@ function _integrate_step_predictor_corrector!(
 
     # Corrector: mechanical part, with the provisional viscous operator.
     G_1 = _pc_growth(phi_1, c_1, context)
-    u_1, gauge_1 = _pc_saddle_solve(ops, Ft.L, 0.5 * dt, dt, Fn.u .+ (0.5 * dt) .* (Fn.E .+ Ft.E .+ Fn.Lu), G_1)
+    u_1, gauge_1 = _pc_saddle_solve(ops, Ft.L, 0.5 * dt, dt, Fn.u .+ (0.5 * dt) .* (Fn.E .+ Ft.E .+ Fn.Lu),
+                                    _pc_constraint(G_1, ops, b_1))
     U_1 = zeros(Float64, Nx + 1, Ny)
     V_1 = zeros(Float64, Nx, Ny + 1)
-    _pc_velocity_arrays!(U_1, V_1, ops, u_1)
+    _pc_velocity_arrays!(U_1, V_1, ops, u_1, b_1)
 
     for (name, field) in (
         ("phi", phi_1), ("Psi", psi_p_1), ("Psi", psi_q_1), ("resource", c_1), ("velocity", u_1),
@@ -1426,18 +1459,20 @@ end
 # INITIALIZATION
 # ==============================================================================
 
-function _make_velocity_compatible_predictor_corrector!(state::FSIState, context::IMEXContext, work::IMEXWorkspace)
+function _make_velocity_compatible_predictor_corrector!(state::FSIState, context::IMEXContext, work::IMEXWorkspace;
+                                                        t::Float64 = 0.0)
     metrics = context.metrics
     ops = context.scheme_operators
     _validate_state(state, metrics)
     all(isfinite, state.V) || throw(ArgumentError("state.V contains non-finite values."))
     _pc_check_incoming_fields(state, work.predictor_corrector)
     G = _pc_growth(state.phi, state.resource, context)
+    b = _pc_inlet_velocity(context.numerics.scheme.boundary, context, t)
     u_init = _pc_velocity_vector(ops, state.U, state.V)
     n = length(u_init)
     zero_operator = spzeros(Float64, n, n)
-    u0, _ = _pc_saddle_solve(ops, zero_operator, 0.0, 1.0, u_init, G)
-    _pc_velocity_arrays!(state.U, state.V, ops, u0)
+    u0, _ = _pc_saddle_solve(ops, zero_operator, 0.0, 1.0, u_init, _pc_constraint(G, ops, b))
+    _pc_velocity_arrays!(state.U, state.V, ops, u0, b)
     return (constraint_linf = maximum(abs, divergence(state.U, state.V, metrics) .- G),)
 end
 
@@ -1460,6 +1495,9 @@ function _pc_diagnostic_pressure(phi, psi_p, psi_q, resource, U, V, t::Float64, 
     resource_rate = (F.A * m .+ F.s) ./ ops.cell_volume
     acceleration = F.E .+ F.Lu
     rhs = ops.D * acceleration .- vec(G_phi) .* vec(F.R) .- vec(G_c) .* resource_rate
+    # Inlets: d/dt of the constraint D u + D_P b(t) = G adds D_P db/dt.
+    inlet_rate = _pc_inlet_acceleration(context.numerics.scheme.boundary, context, t)
+    inlet_rate === nothing || (rhs = rhs .+ ops.D_prescribed * inlet_rate)
     pressure = _pc_pressure_solve(ops, rhs, acceleration, (vec(G_phi) .* vec(F.R), vec(G_c) .* resource_rate))
     return reshape(pressure, metrics.Nx, metrics.Ny)
 end
@@ -1488,7 +1526,10 @@ of being absorbed by the gauge multiplier (see
 `ClassifiedBoundaryOperators.solve_classified_pressure`). On a partially open
 domain (`PartiallyOpenBoundaryData`) `D H` is invertible and `p` is unique;
 the pressure data of the openings enter through their traction load, so a
-uniform shift of the data shifts `p` by the same constant.
+uniform shift of the data shifts `p` by the same constant. With inlets the
+constraint is `D u + D_P b(t) = G` and the braces gain `+ D_P db/dt`, with
+`db/dt` the face means of the `acceleration` datum of each inlet at `t`; the
+inlet faces of `state` must carry `b(t)` (to the rounding of the time level).
 
 The log tensor is read from the workspace if `state.sigma_*` are the tensors
 last written by the scheme, and is otherwise reconstructed (with the
@@ -1506,6 +1547,7 @@ function diagnostic_pressure(state::FSIState, t::Real, context::IMEXContext, wor
     isfinite(t) || throw(ArgumentError("t must be finite."))
     _validate_predictor_corrector_state(state, context)
     _pc_check_incoming_fields(state, work.predictor_corrector)
+    _pc_check_inlet_state(context.numerics.scheme.boundary, state.U, state.V, Float64(t), context)
     psi_p, psi_q, _ = _pc_current_psi(work.predictor_corrector, state)
     return _pc_diagnostic_pressure(
         copy(state.phi), copy(psi_p), copy(psi_q), copy(state.resource),
@@ -1526,7 +1568,7 @@ Right-hand sides of the semi-discrete system of
 time `t`:
 
     dphi/dt = R,   dPsi/dt = (Jp, Jq),   dm/dt = A m + s,
-    du/dt = E + L u - H p,   D u = G(phi, c),
+    du/dt = E + L u - H p,   D u + D_P b(t) = G(phi, c),
 
 with `m = W c`. The returned named tuple contains `G`, `R`, `Jp`, `Jq`, the
 sparse resource operator `A` and load `s` (in mass form), the explicit
@@ -1535,7 +1577,9 @@ acceleration `E`, the homogeneous viscous operator `L` and the velocity vector
 for a closed or partially open domain, whose `E` includes the affine viscous
 load of the wall velocities and, with openings, the rows and traction loads of
 their faces), the cell viscosities `nu`, and the static operators `D`, `H`,
-`cell_volume` and `velocity_mass`. Boundary data are sampled at `t`.
+`cell_volume` and `velocity_mass`. Boundary data are sampled at `t`; the
+normal velocities `b` of inlet faces (`BoundaryInlet`), which enter `E`
+through the affine viscous load, are read from `U` and `V`.
 
 This is the evaluation used by each stage of the scheme, exposed so that
 reference solutions of the semi-discrete system can be computed by an

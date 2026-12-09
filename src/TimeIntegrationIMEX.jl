@@ -89,6 +89,7 @@ export FSIState,
        ClosedDomainBoundaryData,
        closed_domain_boundary_conditions,
        BoundaryOpening,
+       BoundaryInlet,
        PartiallyOpenBoundaryData,
        partially_open_boundary_conditions,
        StructurePreservingPredictorCorrector,
@@ -1349,7 +1350,7 @@ end
 # ==============================================================================
 
 raw"""
-    make_velocity_compatible!(state, context, workspace)
+    make_velocity_compatible!(state, context, workspace; t=0.0)
 
 Evaluate the growth source from the current `phi` and resource fields and
 project the supplied velocity onto
@@ -1364,19 +1365,24 @@ With `StructurePreservingPredictorCorrector`, the velocity is replaced by the
 `M`-orthogonal projection `u^0` onto `D u = G(phi^0, c^0)`, the solution of
 `u^0 + H p^0 = u_init`, `D u^0 = G` (with `<1, p^0>_W = 0` on a closed domain;
 on a closed or partially open domain the normal wall velocities are set to
-zero). The multiplier `p^0` is discarded, the
-correction potential is not used, and a named tuple with the residual
-`constraint_linf = max |D u^0 - G|` is returned. An indicator or resource not
+zero). With inlets (`BoundaryInlet`) the constraint is
+`D u^0 + D_P b(t) = G` and the inlet faces receive `b(t)`, the inlet data at
+the initial time `t`; `t` is used only for the inlet data. The multiplier
+`p^0` is discarded, the correction potential is not used, and a named tuple
+with the residual `constraint_linf = max |D u^0 + D_P b - G|` of the realized
+divergence is returned. An indicator or resource not
 committed by the scheme must satisfy `0 <= phi <= 1` and `c >= 0` exactly;
 it is refused, not clipped, otherwise.
 """
 function make_velocity_compatible!(
     state::FSIState,
     context::IMEXContext,
-    work::IMEXWorkspace,
+    work::IMEXWorkspace;
+    t::Real = 0.0,
 )
+    isfinite(t) || throw(ArgumentError("t must be finite."))
     if context.numerics.scheme isa StructurePreservingPredictorCorrector
-        return _make_velocity_compatible_predictor_corrector!(state, context, work)
+        return _make_velocity_compatible_predictor_corrector!(state, context, work; t = Float64(t))
     end
     _validate_state(state, context.metrics)
     growth_source!(work.G, context.models.growth_source, state.phi, state.resource)

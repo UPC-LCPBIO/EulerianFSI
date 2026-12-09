@@ -825,7 +825,8 @@ end
 # components are U, V, phi, c, the two components of the log tensor, the
 # reconstructed tensor exp(Psi) (the stored sigma), the elastic stress
 # phi c_e (exp(Psi) - I) and the cell stress of the momentum equation; the
-# state error is the largest of them.
+# state error is the largest of them. With inlets the lift solves
+# D u = G - D_P b(t) and the velocity arrays carry b(t).
 function _po_order_core(setup; T, counts, substeps)
     (; grid, metrics, boundary, models, phi0, p0, q0, c0, Ug, Vg) = setup
     Nx, Ny = metrics.Nx, metrics.Ny
@@ -841,9 +842,18 @@ function _po_order_core(setup; T, counts, substeps)
     template = FSIState(zeros(Nx + 1, Ny), zeros(Nx, Ny + 1), phi0, c0, sxx, syy, sxy)
     p0, q0, _ = _PO._pc_current_psi(allocate_imex_workspace(metrics).predictor_corrector, template)
     growth(phi, c) = _PO._pc_growth(phi, c, context)
+    inlet(t) = _PO._pc_inlet_velocity(boundary, context, Float64(t))
+    function lifted(v, G, t)
+        b = inlet(t)
+        return b === nothing ? v .+ B * vec(G) : v .+ B * (vec(G) .- ops.D_prescribed * b)
+    end
+    function arrays(u, t)
+        b = inlet(t)
+        U, V = zeros(Nx + 1, Ny), zeros(Nx, Ny + 1)
+        return b === nothing ? classified_velocity_arrays!(U, V, ops, u) : classified_velocity_arrays!(U, V, ops, u, b)
+    end
     v0 = P * classified_velocity_vector(ops, Ug, Vg)
-    u0 = v0 .+ B * vec(growth(phi0, c0))
-    arrays(u) = classified_velocity_arrays!(zeros(Nx + 1, Ny), zeros(Nx, Ny + 1), ops, u)
+    u0 = lifted(v0, growth(phi0, c0), 0.0)
 
     function reduced(z, t)
         phi = reshape(z[1:m], Nx, Ny)
@@ -851,7 +861,7 @@ function _po_order_core(setup; T, counts, substeps)
         q = reshape(z[2m+1:3m], Nx, Ny)
         mass = z[3m+1:4m]
         c = reshape(mass ./ W, Nx, Ny)
-        U, V = arrays(z[4m+1:end] .+ B * vec(growth(phi, c)))
+        U, V = arrays(lifted(z[4m+1:end], growth(phi, c), t), t)
         F = _PO._pc_freeze(phi, p, q, c, U, V, t, context)
         return vcat(vec(F.R), vec(F.Jp), vec(F.Jq), F.A * mass .+ F.s, P * (F.E .+ F.Lu))
     end
@@ -875,7 +885,7 @@ function _po_order_core(setup; T, counts, substeps)
     q_r = reshape(z[2m+1:3m], Nx, Ny)
     c_r = reshape(z[3m+1:4m] ./ W, Nx, Ny)
     G_r = growth(phi_r, c_r)
-    U_r, V_r = arrays(z[4m+1:end] .+ B * vec(G_r))
+    U_r, V_r = arrays(lifted(z[4m+1:end], G_r, T), T)
     nu_r = fill(setup.nu, Nx, Ny)
     T_r = _PO._pc_cell_stress(phi_r, p_r, q_r, G_r, nu_r, models.elastic_stress)
     sigma_r = (zeros(Nx, Ny), zeros(Nx, Ny), zeros(Nx, Ny))
@@ -884,7 +894,7 @@ function _po_order_core(setup; T, counts, substeps)
     elastic_r = elastic(phi_r, p_r, q_r)
     pressure_r = _PO._pc_diagnostic_pressure(phi_r, p_r, q_r, c_r, U_r, V_r, T, context)
 
-    U0, V0 = arrays(u0)
+    U0, V0 = arrays(u0, 0.0)
     signs = sign.(vcat(vec(U0), vec(V0)))
     branches = (_po_koren_branches(p0, U0, V0), _po_koren_branches(q0, U0, V0))
     state_errors, pressure_errors, thetas, constraints = Float64[], Float64[], Float64[], Float64[]
@@ -893,7 +903,7 @@ function _po_order_core(setup; T, counts, substeps)
     transitions = (signs = 0, branches = 0)
     for n in counts
         work = allocate_imex_workspace(metrics)
-        U, V = arrays(u0)
+        U, V = arrays(u0, 0.0)
         state = FSIState(U, V, copy(phi0), copy(c0), copy(sxx), copy(syy), copy(sxy))
         pc = work.predictor_corrector
         for l in 0:n-1

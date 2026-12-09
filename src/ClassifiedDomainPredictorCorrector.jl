@@ -33,7 +33,7 @@ _classified_resource_sides(b::ClassifiedDomainBoundaryData) = (
 """
 Face classes of the bounded sides, in the form accepted by
 `ClassifiedMACGeometry`: walls everywhere, except the faces of the openings,
-which are pressure faces.
+which are pressure faces, and those of the inlets, which are inlet faces.
 """
 function _classified_face_classes(boundary::ClassifiedDomainBoundaryData, metrics::MeshMetrics)
     openings = _classified_openings(boundary)
@@ -43,7 +43,7 @@ function _classified_face_classes(boundary::ClassifiedDomainBoundaryData, metric
         opening = getfield(openings, side)
         opening === nothing && return :wall
         classes = fill(:wall, length(lines) - 1)
-        classes[_opening_faces(opening, lines, "$side")] .= :pressure
+        classes[_opening_faces(opening, lines, "$side")] .= _opening_class(opening)
         classes
     end
     bottom, top = side_classes(:bottom, x_lines), side_classes(:top, x_lines)
@@ -146,12 +146,16 @@ _has_opening(samples, side::Symbol) = samples.openings !== nothing && getfield(s
 Velocity boundary conditions of one evaluation: the sampled tangential wall
 velocities as Dirichlet vectors (zero at the vertices of the openings), zero
 normal velocity on the sides without openings, and `AdvectiveOutflow(nothing)`
-as the normal condition of a side with an opening, whose normal velocities are
-read from the velocity arrays. The convection and the velocity gradient use
-only the tangential entries.
+as the normal condition of a side with an opening, or `Dirichlet(nothing)` of
+a side with an inlet, whose normal velocities are read from the velocity
+arrays. The convection and the velocity gradient use only the tangential
+entries.
 """
 function _classified_velocity_conditions(samples, metrics::MeshMetrics)
-    normal(side) = _has_opening(samples, side) ? AdvectiveOutflow(nothing) : Dirichlet(0.0)
+    function normal(side)
+        _has_opening(samples, side) || return Dirichlet(0.0)
+        return getfield(samples.openings, side).kind === :inlet ? Dirichlet(nothing) : AdvectiveOutflow(nothing)
+    end
     if metrics.periodic_x
         px = Periodic()
         U = BoundaryConditionSetup(px, px, Dirichlet(samples.bottom_velocity), Dirichlet(samples.top_velocity))
@@ -326,7 +330,11 @@ function _pc_freeze(boundary::ClassifiedDomainBoundaryData, phi, psi_p, psi_q, r
     viscosity_field!(nu, models.viscosity, phi, metrics)
     L = build_classified_viscous_operator(ops, nu)
     u = classified_velocity_vector(ops, U, V)
-    viscous_load = classified_viscous_affine_load(ops, nu, zeros(Float64, ops.nprescribed), samples.traces)
+    # The normal velocities of the prescribed faces: zero on the walls, the
+    # inlet face values of the velocity arrays (b at the time of the arrays).
+    inlets = samples.openings !== nothing && samples.openings.inlets
+    prescribed = inlets ? classified_prescribed_velocity(ops, U, V) : zeros(Float64, ops.nprescribed)
+    viscous_load = classified_viscous_affine_load(ops, nu, prescribed, samples.traces)
     E = _pc_classified_explicit_acceleration(phi, psi_p, psi_q, G, nu, U, V, t, bc_U, bc_V, viscous_load,
                                              samples.openings, context)
 
@@ -367,6 +375,44 @@ end
 _pc_viscous_operator(ops::ClassifiedMACOperators, nu) = build_classified_viscous_operator(ops, nu)
 _pc_velocity_vector(ops::ClassifiedMACOperators, U, V) = classified_velocity_vector(ops, U, V)
 _pc_velocity_arrays!(U, V, ops::ClassifiedMACOperators, u) = classified_velocity_arrays!(U, V, ops, u)
+_pc_velocity_arrays!(U, V, ops::ClassifiedMACOperators, u, b::AbstractVector) =
+    classified_velocity_arrays!(U, V, ops, u, b)
+_pc_constraint(G, ops::ClassifiedMACOperators, b::AbstractVector) = vec(G) .- ops.D_prescribed * b
+
+# ==============================================================================
+# INLETS
+# ==============================================================================
+
+"""A closed domain has no inlet."""
+_classified_inlet_data(::ClassifiedDomainBoundaryData, ops, metrics::MeshMetrics, t::Float64, field::Symbol) = nothing
+
+_pc_inlet_velocity(boundary::ClassifiedDomainBoundaryData, context::IMEXContext, t::Float64) =
+    _classified_inlet_data(boundary, context.scheme_operators, context.metrics, t, :velocity)
+_pc_inlet_acceleration(boundary::ClassifiedDomainBoundaryData, context::IMEXContext, t::Float64) =
+    _classified_inlet_data(boundary, context.scheme_operators, context.metrics, t, :acceleration)
+
+"""
+Check that the velocity arrays carry the inlet data at time `t`: the normal
+velocity of every inlet face equals `b(t)` up to
+`64 eps (max |b(t)| + max(1, |t|) max |db/dt(t)|)`, the rounding of the data
+and of the time level (a time computed as `t + dt` or set to an output time
+may differ from the time of the stage that wrote the arrays by an ulp). A
+velocity that does not carry the data at `t` is refused, not corrected.
+"""
+function _pc_check_inlet_state(boundary::ClassifiedDomainBoundaryData, U, V, t::Float64, context::IMEXContext)
+    b = _pc_inlet_velocity(boundary, context, t)
+    b === nothing && return nothing
+    rate = _pc_inlet_acceleration(boundary, context, t)
+    stored = classified_prescribed_velocity(context.scheme_operators, U, V)
+    tolerance = 64 * eps(Float64) * (maximum(abs, b) + max(1.0, abs(t)) * maximum(abs, rate))
+    k = argmax(abs.(stored .- b))
+    abs(stored[k] - b[k]) <= tolerance || throw(ArgumentError(
+        "$_PC_NAME: the velocity does not carry the inlet data at t = $t: a prescribed face has the normal " *
+        "velocity $(stored[k]) where the inlet datum is $(b[k]) (tolerance $tolerance). Initialize the state " *
+        "with make_velocity_compatible!(state, context, workspace; t = $t)."
+    ))
+    return nothing
+end
 
 """
 Diagnostic pressure of a classified domain. With an opening `D H` is
