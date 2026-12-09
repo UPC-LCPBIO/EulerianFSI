@@ -642,6 +642,7 @@ julia --project=scripts/benchmarks/growth scripts/benchmarks/growth/run_twisted_
 julia --project=scripts/benchmarks/growth scripts/benchmarks/growth/run_kolmogorov_strip.jl --mode=smoke
 julia --project=scripts/benchmarks/growth scripts/benchmarks/growth/run_lid_driven_cavity.jl --mode=smoke
 julia --project=scripts/benchmarks/growth scripts/benchmarks/growth/run_open_cavity.jl --mode=smoke
+julia --project=scripts/benchmarks/growth scripts/benchmarks/growth/run_channel_obstruction.jl --mode=smoke
 ```
 
 Every parameter can be overridden as `--name=value` (lists as `--grids=16,32`).
@@ -658,6 +659,7 @@ and long windows are run only on request.
 | `run_kolmogorov_strip.jl` | Kolmogorov-type forcing on the open strip: a pure-fluid precursor, a checkpoint, then a continuation with no solid, an elastic disk or a growing disk | `smoke`, `precursor`, `continue`, `laminar` |
 | `run_lid_driven_cavity.jl` | An elastic disk in a closed lid-driven cavity, without growth. The impulsive lid is the setting of Sugiyama et al. (2011); a smooth lid is used for temporal verification | `smoke`, `run` (`--configuration=impulsive` or `smooth`, `--solid=false` for the fluid), `temporal` (smooth lid) |
 | `run_open_cavity.jl` | An elastic disk growing in a lid-driven cavity with an aperture `3/8 ≤ x ≤ 5/8` in its bottom side, through which the volume produced by growth leaves. The lid is ramped smoothly to a constant speed. A verification configuration, not a calibrated model | `smoke`, `run` (`--configuration=control`, `growing` or `faster`), `temporal` (with the joins of the transport counted) |
+| `run_channel_obstruction.jl` | Two colonies attached to the walls of a channel `[0, 4] × [0, 1]` grow on a resource carried in by a flow driven by the pressure drop between an inlet and an outlet (`Δp = 2.4`, the drop that drives a mean velocity 1 through the empty channel). Reports the fluid cross-section, its relative reduction, the gap between the colonies, fluxes at sections and brackets of reduction levels; stops when the gap is no longer resolved. Not a calibrated model, and no closing time is predicted | `smoke`, `run` (`--configuration=empty`, `control` or `growing`), `continue` (from a checkpoint) |
 
 Shared infrastructure (`src/`): typed parameters with command-line
 overrides, Gauss–Legendre cell and face means, initial profiles,
@@ -727,7 +729,13 @@ Limitations:
   They are x-periodic rectangles, closed domains without growth, and
   partially open domains (cavities with openings in any side, x-periodic
   channels with openings in the bottom and top sides). Inlets with a
-  prescribed velocity are not.
+  prescribed velocity are not; the channel driver is pressure-driven only.
+- **Channel obstruction.** Only smoke runs (`Ny = 16` to `t = 0.5`,
+  `Ny = 32` to `t = 0.25`) have been made. The model is a diffuse one-domain
+  model, not a contact model: a run stops when the gap between the colonies
+  falls below `max(8h, 2 w₀, 2 w)` (`w` the measured transition width), and
+  complete obstruction is outside its scope. On `Ny = 8` the colonies (height
+  0.15) are not resolved by this rule at `t = 0`.
 - **Open cavity.** No physical calibration is made. The runs are short
   (`t ≤ 2`), and longer runs and finer grids are not reported.
 - **Lid-driven cavity: elastic runs over longer times.** Runs of the elastic

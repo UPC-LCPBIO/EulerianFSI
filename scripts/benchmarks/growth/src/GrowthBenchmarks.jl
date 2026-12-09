@@ -28,7 +28,7 @@ using EulerianFSI.ClassifiedBoundaryOperators
 using EulerianFSI.LogStructureTensor
 using EulerianFSI.StructureTensor: structure_tensor_diagnostics
 using EulerianFSI.GrowthModels: growth_source!, growth_source_derivatives!
-using EulerianFSI.TransportConstitutive: AbstractBodyForce
+using EulerianFSI.TransportConstitutive: AbstractBodyForce, resource_sink!
 import EulerianFSI.TransportConstitutive: body_force!
 
 include("Provenance.jl")
@@ -48,5 +48,6 @@ include("cases/TwistedExpansionCase.jl")
 include("cases/KolmogorovStripCase.jl")
 include("cases/LidDrivenCavityCase.jl")
 include("cases/OpenCavityCase.jl")
+include("cases/ChannelObstructionCase.jl")
 
 end # module GrowthBenchmarks
