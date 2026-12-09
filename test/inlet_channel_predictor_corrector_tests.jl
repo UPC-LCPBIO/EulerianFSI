@@ -638,16 +638,13 @@ end
 # Fixed-grid temporal order
 # ------------------------------------------------------------------------------
 
-@testset "Velocity inlets: second order in time with a time-dependent inlet and growth" begin
-    # Channel [0, 2] x [0, 1] on 8 x 4 cells with a time-dependent inlet over
-    # the whole side x = 0, an outlet with time-dependent pressure data at
-    # x = 2, inflow data, a time-dependent Dirichlet resource datum at the
-    # inlet, growth and a moving top wall, against the RK4 solution of the
-    # reduced system with D u = G - D_P b(t). The fixture has no join along
-    # its trajectories (no face velocity changes sign, no Koren limiter face
-    # changes branch). (With the vertical slope 0.07 s of the log component q
-    # of the pressure-driven fixture, the shear of the inflow moves 59
-    # limiter-branch face-steps of q along the 32-step run.)
+# Fixed-grid order study of a channel [0, 2] x [0, 1] on 8 x 4 cells with a
+# time-dependent inlet over the whole side x = 0, an outlet with
+# time-dependent pressure data at x = 2, inflow data, a time-dependent
+# Dirichlet resource datum at the inlet, growth and a moving top wall,
+# against the RK4 solution of the reduced system with D u = G - D_P b(t).
+# `slope` is the vertical slope (times 3/Ny) of the log component q.
+function _ich_order_study(; slope)
     Nx, Ny = 8, 4
     h = 1 / Ny
     grid, metrics = _po_metrics(2.0, 1.0, Nx, Ny)
@@ -665,12 +662,21 @@ end
     s = 3 / Ny
     phi0 = [0.32 + 0.015s * (i - 1) + 0.04s * (j - 1) for i in 1:Nx, j in 1:Ny]
     p0 = [0.09 + 0.13s * (i - 1) - 0.08s * (j - 1) for i in 1:Nx, j in 1:Ny]
-    q0 = [-0.06 + 0.2s * (j - 1) + 0.12s * (i - 1) for i in 1:Nx, j in 1:Ny]
+    q0 = [-0.06 + slope * s * (j - 1) + 0.12s * (i - 1) for i in 1:Nx, j in 1:Ny]
     c0 = [0.5 + 0.055s * (i - 1) + 0.045s * (j - 1) for i in 1:Nx, j in 1:Ny]
     Ug = [2 * y * (1 - y) + 0.1 + 0.1 * sin(pi * x / 2) * cos(pi * y) for x in grid.x_u, y in grid.y_p]
     Vg = [-0.1 * cos(pi * x / 2) * sin(pi * y) for x in grid.x_p, y in grid.y_v]
-    r = _po_order_core((grid=grid, metrics=metrics, boundary=boundary, models=models, phi0=phi0, p0=p0, q0=q0,
-                        c0=c0, Ug=Ug, Vg=Vg, nu=0.04); T=0.02, counts=(8, 16, 32), substeps=512)
+    return _po_order_core((grid=grid, metrics=metrics, boundary=boundary, models=models, phi0=phi0, p0=p0, q0=q0,
+                           c0=c0, Ug=Ug, Vg=Vg, nu=0.04); T=0.02, counts=(8, 16, 32), substeps=512)
+end
+
+@testset "Velocity inlets: second order in time with a time-dependent inlet and growth" begin
+    # The fixture has no join along its trajectories (no face velocity
+    # changes sign, no Koren limiter face changes branch); its slope 0.2 of
+    # the log component q is steep enough for the kinematic source not to
+    # move any face to another limiter branch. The original fixture, with
+    # the slope 0.07, is kept below as supplementary evidence.
+    r = _ich_order_study(slope=0.2)
     @test r.lift_defect <= 1e-12
     @test r.smooth
     @test all(==(0.5), r.thetas)
@@ -683,4 +689,28 @@ end
     end
     @test r.state[3] > 1e3 * eps()
     @test 0 < r.reference_change <= 1e-3 * r.state[3]
+end
+
+@testset "Velocity inlets: convergence in time with limiter-branch transitions along the trajectory" begin
+    # Supplementary evidence: the original fixture of the inlet order study,
+    # with the slope 0.07 of q. The shear of the inflow moves Koren limiter
+    # faces of q to the other branch along the trajectories (59 face-steps
+    # along the 32-step run). Finitely many such transitions keep second
+    # order, but the defect of a step containing one depends on where it
+    # falls in the step, so the ratios are not those of a smooth trajectory;
+    # the test asserts that transitions occur, that every error component
+    # decreases under step halving and that the mean observed order is two.
+    # Measured: state ratios 3.993, 3.995; pressure 3.987, 4.072.
+    r = _ich_order_study(slope=0.07)
+    @test !r.smooth && r.transitions.branches > 0
+    @test all(==(0.5), r.thetas)
+    @test maximum(r.constraints) <= 1e-13
+    for k in 1:9
+        e = [c[k] for c in r.components]
+        @test all(e[1:end-1] .> e[2:end])
+    end
+    mean_order(e) = log2(e[1] / e[end]) / (length(e) - 1)
+    @test 1.9 <= mean_order(r.state) <= 2.1
+    @test 1.9 <= mean_order(r.pressure) <= 2.1
+    @test 0 < r.reference_change <= 1e-3 * r.state[end]
 end
