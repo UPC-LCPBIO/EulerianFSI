@@ -60,7 +60,8 @@ julia --project=. -e 'using Pkg; Pkg.instantiate()'
 
 - `src/`: solver modules (grid, operators, projection, transport,
   constitutive closures, time integration).
-- `scripts/benchmarks/`: simulation drivers and a convergence post-processor.
+- `benchmarks/legacy/`: earlier simulation drivers and a convergence
+  post-processor, run in the root environment.
 - `scripts/benchmarks/growth/`: benchmarks of
   `StructurePreservingPredictorCorrector`, with their own environment,
   references and tests (see [Growth benchmarks](#growth-benchmarks)).
@@ -74,20 +75,20 @@ Lid-driven cavity with a deformable disk, compared with the digitized
 reference trajectory of [3]:
 
 ```bash
-julia --project=. scripts/benchmarks/run_sugiyama_lid_driven_cavity.jl --N=128 --T=20 --phase-field=acdi
+julia --project=. benchmarks/legacy/run_sugiyama_lid_driven_cavity.jl --N=128 --T=20 --phase-field=acdi
 ```
 
 Wall-supported hyperelastic filament under Kolmogorov forcing:
 
 ```bash
-julia --project=. scripts/benchmarks/run_wall_supported_filament_kolmogorov_flow.jl --N=128 --T=10 --phase-field=uwcdi
+julia --project=. benchmarks/legacy/run_wall_supported_filament_kolmogorov_flow.jl --N=128 --T=10 --phase-field=uwcdi
 ```
 
 Biofilm growth in an x-periodic channel with an open upper edge (uses
 `StructurePreservingSSPIMEX2` with `open_outlet=true` by default):
 
 ```bash
-julia --project=. scripts/benchmarks/run_biofilm_growth.jl --N=64 --T=4
+julia --project=. benchmarks/legacy/run_biofilm_growth.jl --N=64 --T=4
 ```
 
 - `--phase-field` accepts `current_cdi` (default), `acdi` or `uwcdi`.
@@ -98,7 +99,7 @@ julia --project=. scripts/benchmarks/run_biofilm_growth.jl --N=64 --T=4
 - The drivers keep their configured defaults unless these are overridden from
   the command line.
 - Results, diagnostics and figures are written under `outputs/`.
-- `scripts/benchmarks/analyze_convergence.jl --study-dir=<path>` summarizes a
+- `benchmarks/legacy/analyze_convergence.jl --study-dir=<path>` summarizes a
   completed cavity mesh-refinement study.
 
 The drivers of `StructurePreservingPredictorCorrector` are described in

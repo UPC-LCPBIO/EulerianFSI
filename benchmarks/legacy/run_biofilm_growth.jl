@@ -15,7 +15,7 @@
 # scheme on the same problem.
 #
 # Usage:
-#   julia --project=. scripts/benchmarks/run_biofilm_growth.jl \
+#   julia --project=. benchmarks/legacy/run_biofilm_growth.jl \
 #         [--scheme=sp|fractional_step] [--N=32] [--T=4] [--dt=...] [--open-outlet=true|false] \
 #         [--solver=iterative|direct] [--max-rejections=30] [--output-root=...]
 #

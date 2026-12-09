@@ -2,7 +2,7 @@ using Test
 
 @testset "Biofilm growth driver: process exit status" begin
     root = dirname(@__DIR__)
-    driver = joinpath(root, "scripts", "benchmarks", "run_biofilm_growth.jl")
+    driver = joinpath(root, "benchmarks", "legacy", "run_biofilm_growth.jl")
     run_driver(args, output_root) = run(ignorestatus(pipeline(
         `$(Base.julia_cmd()) --project=$root $driver $args --output-root=$output_root`;
         stdout=devnull,

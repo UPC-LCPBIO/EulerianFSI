@@ -118,7 +118,7 @@ end
     end
 end
 
-include(joinpath(@__DIR__, "..", "scripts", "benchmarks", "BenchmarkUtilities.jl"))
+include(joinpath(@__DIR__, "..", "benchmarks", "legacy", "BenchmarkUtilities.jl"))
 using .BenchmarkUtilities
 
 @testset "Benchmark interface-study utilities" begin
@@ -146,7 +146,7 @@ using .BenchmarkUtilities
 end
 
 
-include(joinpath(@__DIR__, "..", "scripts", "benchmarks", "analyze_convergence.jl"))
+include(joinpath(@__DIR__, "..", "benchmarks", "legacy", "analyze_convergence.jl"))
 
 @testset "Convergence-order postprocessor" begin
     # q(h) = q_exact + 3 h^2 should recover second order on non-uniform h.
