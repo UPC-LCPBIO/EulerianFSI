@@ -227,8 +227,21 @@ end
     E[ops.pressure_faces] .= classified_traction_load(ops, nus, zeros(_PCHQ, 8, 4), datum)
     p = [dp * (1 - x[i] / Lx) for i in 1:8, j in 1:4]
     @test L * u .+ E == ops.H * vec(p)
-    # The interior rows and the pressure-face rows next to a wall.
+    # Signs. The gradient of p is -dp/Lx = -2 nu A, and L u = -2 nu A on every
+    # x-row. On the interior rows H p is that gradient. On a pressure-face row
+    # H p is the homogeneous gradient, with zero pressure on the face,
+    # -s_f p_K/d_f, and the datum enters only through the affine load
+    # E_f = -s_f p_f/d_f (s_f = -1 at x = 0, +1 at x = Lx; d_f = h/2): at the
+    # inlet H p = 2 p_K/h and E_f = 2 dp/h, at the outlet H p = -2 p_K/h and
+    # E_f = 0, and H p - E_f = -s_f (p_K - p_f)/d_f = -dp/Lx at both.
+    Hp = ops.H * vec(p)
     Lu = L * u
+    @test all(Lu[ops.xfree[i, j]] == -2nu * A == -dp / Lx for i in 1:9, j in 1:4)
+    @test all(Hp[ops.xfree[i, j]] == -dp / Lx for i in 2:8, j in 1:4)
+    @test all(Hp[ops.xfree[1, j]] == 2p[1, j] / h && E[ops.xfree[1, j]] == 2dp / h for j in 1:4)
+    @test all(Hp[ops.xfree[9, j]] == -2p[8, j] / h == -dp / Lx && iszero(E[ops.xfree[9, j]]) for j in 1:4)
+    @test all(Hp[ops.xfree[i, j]] - E[ops.xfree[i, j]] == -dp / Lx for i in (1, 9), j in 1:4)
+    # The interior rows and the pressure-face rows next to a wall.
     @test Lu[ops.xfree[3, 1]] == nu * (U[3, 2] - 3U[3, 1]) / h^2
     @test Lu[ops.xfree[1, 1]] == nu * (U[1, 2] - 3U[1, 1]) / h^2
     @test Lu[ops.xfree[9, 4]] == nu * (U[9, 3] - 3U[9, 4]) / h^2
