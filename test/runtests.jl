@@ -247,4 +247,6 @@ include(joinpath(@__DIR__, "inlet_channel_predictor_corrector_tests.jl"))
 
 include(joinpath(@__DIR__, "predictor_corrector_interface_tests.jl"))
 
+include(joinpath(@__DIR__, "predictor_corrector_regression_tests.jl"))
+
 include(joinpath(@__DIR__, "benchmark_driver_tests.jl"))

@@ -354,6 +354,25 @@ _classified_openings(b::PartiallyOpenBoundaryData) =
     (bottom = b.bottom_opening, top = b.top_opening, left = b.left_opening, right = b.right_opening)
 
 """
+The open channel as a partially open domain: walls at rest, an opening over
+the whole side `y = Ly` (from the first to the last grid line of the side)
+carrying the outlet pressure and the inflow data of `boundary`, the diffusive
+resource conditions `resource_wall` on `y = 0` and `resource_outlet` on
+`y = Ly`, and the resource source. Its data are evaluated at the same face
+centres and with the same forms (number, vector per column, callable
+`(x, t)`) as those of `boundary`, so that the open channel and this domain
+define the same discrete scheme.
+"""
+function _partially_open_channel(boundary::OpenChannelBoundaryData, metrics::MeshMetrics)
+    side = _grid_lines(metrics.dx_c)[end]
+    opening = BoundaryOpening((0.0, side); pressure = boundary.outlet_pressure, phi_inflow = boundary.phi_inflow,
+                              sigma_inflow = boundary.sigma_inflow, resource_inflow = boundary.resource_inflow)
+    return PartiallyOpenBoundaryData(top_opening = opening, resource_bottom = boundary.resource_wall,
+                                     resource_top = boundary.resource_outlet,
+                                     resource_source = boundary.resource_source)
+end
+
+"""
 Faces of a side (indices along the side, increasing) inside the intervals of
 `opening`. Every interval endpoint must coincide with a grid line `lines[k]`
 up to `64 eps` times the length of the side.

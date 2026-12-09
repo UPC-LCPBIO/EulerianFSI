@@ -1,7 +1,9 @@
 # Structure-preserving predictor-corrector scheme with resource-driven growth:
-# the open channel, and the shared step of the domains assembled from
-# classified boundary faces (ClassifiedDomainPredictorCorrector.jl and the
-# files of its configurations). Included in the TimeIntegrationIMEX module.
+# the boundary data of the open channel, and the step shared by all
+# configurations, which are assembled from classified boundary faces
+# (ClassifiedDomainPredictorCorrector.jl and the files of its configurations;
+# the open channel is evaluated as a partially open domain). Included in the
+# TimeIntegrationIMEX module.
 
 # ==============================================================================
 # SCHEME-OWNED BOUNDARY DATA
@@ -168,6 +170,17 @@ function _check_resource_source(values, when::AbstractString)
     return values
 end
 
+"""Cell centres `x_k + w_k/2` of cells of widths `w_k`, with `x_1 = 0` and `x_{k+1} = x_k + w_k`."""
+function _source_centres(widths)
+    centres = zeros(Float64, length(widths))
+    left = 0.0
+    for k in eachindex(widths)
+        centres[k] = left + 0.5 * widths[k]
+        left += widths[k]
+    end
+    return centres
+end
+
 """
 Cell values of the resource source at time `t`, or `nothing` for the default
 zero source (which then adds nothing to the resource load).
@@ -181,13 +194,7 @@ function _evaluate_resource_source(data, metrics::MeshMetrics, t::Float64)
         size(data) == (Nx, Ny) || throw(DimensionMismatch("resource_source must have size ($Nx, $Ny)."))
         Float64.(data)
     elseif applicable(data, 0.0, 0.0, 0.0)
-        x = _column_centres(metrics)
-        y = zeros(Float64, Ny)
-        bottom = 0.0
-        for j in 1:Ny
-            y[j] = bottom + 0.5 * metrics.dy_c[j]
-            bottom += metrics.dy_c[j]
-        end
+        x, y = _source_centres(metrics.dx_c), _source_centres(metrics.dy_c)
         [Float64(data(x[i], y[j], t)) for i in 1:Nx, j in 1:Ny]
     else
         result = data(t)
@@ -233,69 +240,6 @@ function _unimodular_log(sxx::Float64, syy::Float64, sxy::Float64, name::Abstrac
 end
 
 _psi_inflow_value(sxx::Float64, syy::Float64, sxy::Float64) = _unimodular_log(sxx, syy, sxy, "sigma_inflow")
-
-"""Column centres of the channel, with the origin of the domain at x = 0."""
-function _column_centres(metrics::MeshMetrics)
-    x = zeros(Float64, metrics.Nx)
-    left = 0.0
-    for i in 1:metrics.Nx
-        x[i] = left + 0.5 * metrics.dx_c[i]
-        left += metrics.dx_c[i]
-    end
-    return x
-end
-
-function _evaluate_column_datum(data, x::Vector{Float64}, t::Float64, name::AbstractString)
-    n = length(x)
-    values = if data isa Number
-        fill(Float64(data), n)
-    elseif data isa AbstractVector
-        length(data) == n || throw(DimensionMismatch("$name must have one value per cell column ($n)."))
-        Float64.(data)
-    else
-        applicable(data, x[1], t) || throw(ArgumentError("$name must be callable as $name(x, t)."))
-        [Float64(data(x[i], t)) for i in 1:n]
-    end
-    all(isfinite, values) || throw(ArgumentError("$name must be finite at t = $t."))
-    return values
-end
-
-"""
-Samples of the boundary data at time `t`, one value per cell column: the
-outlet pressure, the inflow indicator, the inflow logarithm `(p, q)`, the
-advective resource inflow and the Dirichlet resource data on `Gamma_0` and
-`Gamma` (`nothing` for zero diffusive flux).
-"""
-function _open_channel_samples(boundary::OpenChannelBoundaryData, metrics::MeshMetrics, t::Float64)
-    x = _column_centres(metrics)
-    pressure = _evaluate_column_datum(boundary.outlet_pressure, x, t, "outlet_pressure")
-    phi_in = _check_phi_inflow(_evaluate_column_datum(boundary.phi_inflow, x, t, "phi_inflow"))
-    sxx = _evaluate_column_datum(boundary.sigma_inflow.xx, x, t, "sigma_inflow.xx")
-    syy = _evaluate_column_datum(boundary.sigma_inflow.yy, x, t, "sigma_inflow.yy")
-    sxy = _evaluate_column_datum(boundary.sigma_inflow.xy, x, t, "sigma_inflow.xy")
-    psi_p = zeros(Float64, length(x))
-    psi_q = zeros(Float64, length(x))
-    for i in eachindex(x)
-        psi_p[i], psi_q[i] = _psi_inflow_value(sxx[i], syy[i], sxy[i])
-    end
-    c_in = _check_nonnegative(_evaluate_column_datum(boundary.resource_inflow, x, t, "resource_inflow"), "resource_inflow")
-    wall = boundary.resource_wall isa Dirichlet ?
-        _check_nonnegative(_evaluate_column_datum(boundary.resource_wall.value, x, t, "resource_wall"), "resource_wall") :
-        nothing
-    outlet = boundary.resource_outlet isa Dirichlet ?
-        _check_nonnegative(_evaluate_column_datum(boundary.resource_outlet.value, x, t, "resource_outlet"), "resource_outlet") :
-        nothing
-    return (
-        outlet_pressure = pressure,
-        phi_inflow = phi_in,
-        psi_p_inflow = psi_p,
-        psi_q_inflow = psi_q,
-        resource_inflow = c_in,
-        resource_wall = wall,
-        resource_outlet = outlet,
-        resource_source = _evaluate_resource_source(boundary.resource_source, metrics, t),
-    )
-end
 
 raw"""
     open_channel_boundary_conditions(boundary::OpenChannelBoundaryData) -> FSIBoundaryConditions
@@ -382,8 +326,9 @@ below). The
 discrete state is `Y = (phi, Psi, c, u)`: the indicator `phi`, the
 trace-free logarithm `Psi = log B = [p q; q -p]` of the elastic tensor, the
 resource `c` (advanced in mass form `m = W c`) and the MAC velocity `u`,
-whose unknowns include the normal velocities on `Gamma` (see
-`OpenChannelOperators`). One step from a compatible state `Y^n`
+whose unknowns include the normal velocities on `Gamma` (the faces of
+`Gamma` are the pressure faces of `ClassifiedBoundaryOperators`). One step
+from a compatible state `Y^n`
 (`D u^n = G^n`) at `t^n` is:
 
 1. Reject with `InadmissibleTimeStep` (stage 1) if `C_h(u^n, dt) > cfl_max`,
@@ -411,11 +356,11 @@ Operators. `R` is the UWCDI flux divergence with the realized-divergence
 source `phi (D u)`; `J` is the Koren (`kappa = 1/3`) transport of `Psi` plus
 the exact log kinematics with `L_e = grad_h u - G/2 I`; `A` is the resource
 operator of `ResourceTransport.assemble_resource_mass_operator`; `L(phi)` is
-the homogeneous viscous operator of `OpenChannelOperators`; and
+the homogeneous viscous operator of `ClassifiedBoundaryOperators`; and
 `E = -C_h(u) + G_face u + D_h(T) + f(t) + E_Gamma` with the cellwise stress
 `T = phi/Ca (exp(Psi) - I) - nu G I`, the conservative convection `C_h` (with
 the half-cell row on `Gamma`), the body force `f` and the open-boundary load
-`E_Gamma` (`open_channel_outlet_traction_load`), which carries the traction
+`E_Gamma` (`classified_traction_load`), which carries the traction
 `2 EX(nu G)` and the pressure datum `p_Gamma` and enters only through `E`.
 Inflow data `phi_in`, `Psi_in` and `c_in` enter only through donor and face
 values, and the diffusive resource data only through `s`. All linear systems
@@ -483,6 +428,15 @@ square) gives the consistent choice, while the structural properties hold for
 every `alpha >= 1`.
 Boundary data are owned by `boundary` (see `OpenChannelBoundaryData`), and
 the boundary conditions must be `open_channel_boundary_conditions(boundary)`.
+
+Implementation. The open channel is evaluated as the partially open domain
+with a wall at `y = 0` and one opening over the whole side `y = Ly` carrying
+the outlet data: its operators are those of `ClassifiedBoundaryOperators`
+with the bottom faces classified as walls and the top faces as pressure
+faces, which coincide entry by entry, and bitwise in floating point, with
+those of `OpenChannelOperators`, and its evaluations are those of the
+partially open domains below. Only the data type, the derived boundary
+conditions and the configuration gate are specific to the open channel.
 
 Closed domains. With `boundary::ClosedDomainBoundaryData` every bounded side
 is an impermeable wall with a prescribed tangential velocity: a cavity
@@ -810,18 +764,34 @@ _validate_predictor_corrector_configuration(metrics, bcs, models, numerics) =
 function _validate_predictor_corrector_configuration(boundary::OpenChannelBoundaryData, metrics, bcs, models, numerics)
     _validate_predictor_corrector_geometry(metrics)
     _validate_open_channel_boundary_conditions(bcs, boundary)
+    _validate_partially_open_data(_partially_open_channel(boundary, metrics), metrics)
     _validate_predictor_corrector_models(models, numerics)
     return nothing
 end
 
 function _build_predictor_corrector_context(metrics, bcs, models, numerics)
     _validate_predictor_corrector_configuration(metrics, bcs, models, numerics)
-    operators = _build_predictor_corrector_operators(numerics.scheme.boundary, metrics)
+    boundary = _pc_evaluated_boundary(numerics.scheme.boundary, metrics)
+    operators = _build_predictor_corrector_operators(boundary, metrics)
     return IMEXContext(metrics, bcs, models, numerics, nothing, nothing, operators)
 end
 
-_build_predictor_corrector_operators(::OpenChannelBoundaryData, metrics::MeshMetrics) =
-    build_open_channel_operators(metrics)
+"""
+    _pc_boundary(context) -> PredictorCorrectorBoundaryData
+
+The boundary data through which the scheme evaluates `context`: the data of
+the scheme, except that the open channel (`OpenChannelBoundaryData`) is
+evaluated as the equivalent partially open domain, a channel periodic in x
+with a wall at `y = 0` and one opening over the whole side `y = Ly` that
+carries the outlet data (`_partially_open_channel`). Every configuration is
+therefore assembled by the classified operators and evaluated by the same
+code; the open channel keeps its own data type, boundary conditions and
+configuration gate.
+"""
+_pc_boundary(context::IMEXContext) = _pc_evaluated_boundary(context.numerics.scheme.boundary, context.metrics)
+_pc_evaluated_boundary(boundary::PredictorCorrectorBoundaryData, metrics::MeshMetrics) = boundary
+_pc_evaluated_boundary(boundary::OpenChannelBoundaryData, metrics::MeshMetrics) =
+    _partially_open_channel(boundary, metrics)
 
 _predictor_corrector_boundary_conditions(boundary::OpenChannelBoundaryData, metrics::MeshMetrics) =
     open_channel_boundary_conditions(boundary)
@@ -873,130 +843,13 @@ function _pc_cell_stress(phi, psi_p, psi_q, G, nu, elastic_stress)
 end
 
 """
-Explicit acceleration `E = -C_h(u) + G_face u + D_h(T) + f(t) + E_Gamma` as a
-velocity vector. The interior rows use the conservative convection and the
-stress divergence of the repository; the outlet rows use the half-cell
-convection `(V_N^2 - Vbar_N^2)/(h/2)` and `G_N V_N`.
-"""
-function _pc_explicit_acceleration(phi, psi_p, psi_q, G, nu, U, V, t::Float64, p_gamma, context::IMEXContext)
-    metrics = context.metrics
-    models = context.models
-    ops = context.scheme_operators
-    Nx, Ny = metrics.Nx, metrics.Ny
-
-    Cu, Cv = conservative_convection(U, V, metrics, context.bcs.U, context.bcs.V)
-    Txx, Tyy, Txy = _pc_cell_stress(phi, psi_p, psi_q, G, nu, models.elastic_stress)
-    Su, Sv = symmetric_stress_divergence(Txx, Tyy, Txy, metrics)
-    fu = zeros(Float64, Nx + 1, Ny)
-    fv = zeros(Float64, Nx, Ny + 1)
-    body_force!(fu, fv, models.body_force, t, metrics)
-    load = open_channel_outlet_traction_load(ops, nu, G, p_gamma)
-
-    Eu = zeros(Float64, Nx + 1, Ny)
-    Ev = zeros(Float64, Nx, Ny + 1)
-    half = metrics.dy_f[Ny + 1] / 2
-    @inbounds for j in 1:Ny, i in 1:Nx
-        im = mod1(i - 1, Nx)
-        Gx = metrics.wL_c2fx[i] * G[im, j] + metrics.wR_c2fx[i] * G[i, j]
-        Eu[i, j] = -Cu[i, j] + Gx * U[i, j] + Su[i, j] + fu[i, j]
-        if j < Ny
-            Gy = metrics.wB_c2fy[j + 1] * G[i, j] + metrics.wT_c2fy[j + 1] * G[i, j + 1]
-            Ev[i, j + 1] = -Cv[i, j + 1] + Gy * V[i, j + 1] + Sv[i, j + 1] + fv[i, j + 1]
-        else
-            v_bar = metrics.wB_f2cy[Ny] * V[i, Ny] + metrics.wT_f2cy[Ny] * V[i, Ny + 1]
-            convection = (V[i, Ny + 1]^2 - v_bar^2) / half
-            Ev[i, Ny + 1] = -convection + G[i, Ny] * V[i, Ny + 1] + Sv[i, Ny + 1] + fv[i, Ny + 1] + load[i]
-        end
-    end
-    return open_channel_velocity_vector(ops, Eu, Ev)
-end
-
-"""
 All frozen quantities of one evaluation at the state
 `(phi, Psi = (psi_p, psi_q), c, u = (U, V))` and time `t`; see
 `StructurePreservingPredictorCorrector`. The boundary data are sampled once,
 at `t`.
 """
 _pc_freeze(phi, psi_p, psi_q, resource, U, V, t::Float64, context::IMEXContext) =
-    _pc_freeze(context.numerics.scheme.boundary, phi, psi_p, psi_q, resource, U, V, t, context)
-
-function _pc_freeze(boundary::OpenChannelBoundaryData, phi, psi_p, psi_q, resource, U, V, t::Float64,
-                    context::IMEXContext)
-    metrics = context.metrics
-    models = context.models
-    ops = context.scheme_operators
-    Nx, Ny = metrics.Nx, metrics.Ny
-    samples = _open_channel_samples(boundary, metrics, t)
-    px = Periodic()
-    bc_phi = BoundaryConditionSetup(px, px, Neumann(0.0), AdvectiveOutflow(samples.phi_inflow))
-    bc_p = BoundaryConditionSetup(px, px, Neumann(0.0), Dirichlet(samples.psi_p_inflow))
-    bc_q = BoundaryConditionSetup(px, px, Neumann(0.0), Dirichlet(samples.psi_q_inflow))
-
-    G = zeros(Float64, Nx, Ny)
-    growth_source!(G, models.growth_source, phi, resource)
-    divergence_u = divergence(U, V, metrics)
-
-    R = phase_field_rhs(models.phase_field_method, U, V, phi, divergence_u, metrics, bc_phi)
-
-    du_dx, du_dy, dv_dx, dv_dy = velocity_gradient(U, V, metrics, context.bcs.U, context.bcs.V)
-    transport_p = log_tensor_advection(psi_p, U, V, metrics, bc_p)
-    transport_q = log_tensor_advection(psi_q, U, V, metrics, bc_q)
-    Jp = zeros(Float64, Nx, Ny)
-    Jq = zeros(Float64, Nx, Ny)
-    @inbounds for k in eachindex(G)
-        spherical = 0.5 * G[k]
-        kp, kq = log_kinematic_tendency(
-            Float64(psi_p[k]), Float64(psi_q[k]),
-            du_dx[k] - spherical, du_dy[k], dv_dx[k], dv_dy[k] - spherical,
-        )
-        Jp[k] = transport_p[k] + psi_p[k] * divergence_u[k] + kp
-        Jq[k] = transport_q[k] + psi_q[k] * divergence_u[k] + kq
-    end
-
-    diffusivity = zeros(Float64, Nx, Ny)
-    diffusivity_field!(diffusivity, models.diffusivity, phi, metrics)
-    consumption = zeros(Float64, Nx, Ny)
-    consumption_coefficient!(consumption, models.resource_consumption, phi, resource, metrics)
-    A, s = assemble_resource_mass_operator(
-        ops.geometry, U, V, diffusivity, consumption;
-        inflow_top=samples.resource_inflow,
-        bottom_dirichlet=samples.resource_wall,
-        top_dirichlet=samples.resource_outlet,
-        consumption_atol=_pc_consumption_allowance(models.resource_consumption, resource, metrics),
-    )
-    source_integral = 0.0
-    if samples.resource_source !== nothing
-        s = s .+ ops.cell_volume .* vec(samples.resource_source)
-        source_integral = _cell_integral(samples.resource_source, metrics)
-    end
-
-    nu = zeros(Float64, Nx, Ny)
-    viscosity_field!(nu, models.viscosity, phi, metrics)
-    L = build_open_channel_viscous_operator(ops, nu)
-    u = open_channel_velocity_vector(ops, U, V)
-    E = _pc_explicit_acceleration(phi, psi_p, psi_q, G, nu, U, V, t, samples.outlet_pressure, context)
-
-    return (
-        t = t,
-        samples = samples,
-        bc_phi = bc_phi,
-        G = G,
-        divergence = divergence_u,
-        R = R,
-        Jp = Jp,
-        Jq = Jq,
-        diffusivity = diffusivity,
-        consumption = consumption,
-        A = A,
-        s = s,
-        source_integral = source_integral,
-        nu = nu,
-        L = L,
-        u = u,
-        Lu = L * u,
-        E = E,
-    )
-end
+    _pc_freeze(_pc_boundary(context), phi, psi_p, psi_q, resource, U, V, t, context)
 
 function _pc_growth(phi, resource, context::IMEXContext)
     G = zeros(Float64, size(phi))
@@ -1004,41 +857,13 @@ function _pc_growth(phi, resource, context::IMEXContext)
     return G
 end
 
-"""
-Solve `(I - b L) u + gamma H p = r`, `D u = g` with a sparse direct
-factorization and return `u`; the multiplier `p` is discarded.
-"""
-function _pc_saddle_velocity(ops::OpenChannelMACOperators, L, b::Float64, gamma::Float64, r::AbstractVector, g)
-    K = build_open_channel_saddle_matrix(ops, L, b, gamma)
-    solution = lu(K) \ vcat(r, vec(g))
-    return solution[1:length(r)]
-end
-
-"""
-Velocity and gauge multiplier `(u, mu)` of the stage system
-`(I - b L) u + gamma H p = r`, `D u = g`. The open channel needs no gauge
-(`mu = 0`); a closed domain solves the bordered system with
-`<1, p>_W = 0` after refusing incompatible `g`.
-"""
-_pc_saddle_solve(ops::OpenChannelMACOperators, L, b::Float64, gamma::Float64, r::AbstractVector, g) =
-    (_pc_saddle_velocity(ops, L, b, gamma, r, g), 0.0)
-
-_pc_viscous_operator(ops::OpenChannelMACOperators, nu) = build_open_channel_viscous_operator(ops, nu)
-_pc_velocity_vector(ops::OpenChannelMACOperators, U, V) = open_channel_velocity_vector(ops, U, V)
-_pc_velocity_arrays!(U, V, ops::OpenChannelMACOperators, u) = open_channel_velocity_arrays!(U, V, ops, u)
-
-"""Pressure of `D H p = rhs` for the open channel, where `D H` is invertible."""
-_pc_pressure_solve(ops::OpenChannelMACOperators, rhs, acceleration, other) = lu(sparse(ops.D * ops.H)) \ rhs
-
 # Inlets: prescribed-velocity faces with nonzero normal velocity. A
 # configuration with inlets returns the vector `b(t)` of the prescribed
-# faces and its time derivative; the constraint of a stage at `t` is then
-# `D u + D_P b(t) = G`, the new velocity carries `b(t)` on the prescribed
-# faces, and the diagnostic pressure gains `D_P db/dt`. Without inlets these
-# return `nothing` and the scheme is unchanged.
-_pc_inlet_velocity(::PredictorCorrectorBoundaryData, context::IMEXContext, t::Float64) = nothing
-_pc_inlet_acceleration(::PredictorCorrectorBoundaryData, context::IMEXContext, t::Float64) = nothing
-_pc_check_inlet_state(::PredictorCorrectorBoundaryData, U, V, t::Float64, context::IMEXContext) = nothing
+# faces and its time derivative (`_pc_inlet_velocity`,
+# `_pc_inlet_acceleration`, ClassifiedDomainPredictorCorrector.jl); the
+# constraint of a stage at `t` is then `D u + D_P b(t) = G`, the new velocity
+# carries `b(t)` on the prescribed faces, and the diagnostic pressure gains
+# `D_P db/dt`. Without inlets they return `nothing` and the scheme is unchanged.
 _pc_constraint(G, ops, ::Nothing) = G
 _pc_velocity_arrays!(U, V, ops, u, ::Nothing) = _pc_velocity_arrays!(U, V, ops, u)
 
@@ -1112,14 +937,6 @@ function _pc_check_incoming_fields(state::FSIState, pc::PredictorCorrectorWorksp
     return nothing
 end
 
-"""Largest magnitude of the resource boundary data sampled at one freeze."""
-function _pc_resource_data_scale(::OpenChannelBoundaryData, samples)
-    scale = maximum(abs, samples.resource_inflow)
-    samples.resource_wall === nothing || (scale = max(scale, maximum(abs, samples.resource_wall)))
-    samples.resource_outlet === nothing || (scale = max(scale, maximum(abs, samples.resource_outlet)))
-    return scale
-end
-
 """
 Bounds of an internally generated indicator and resource (a stage value or
 the endpoint). In exact arithmetic they hold under the conditions of the
@@ -1168,20 +985,7 @@ function _pc_current_psi(pc::PredictorCorrectorWorkspace, state::FSIState)
 end
 
 _validate_predictor_corrector_state(state::FSIState, context::IMEXContext) =
-    _validate_predictor_corrector_state(context.numerics.scheme.boundary, state, context)
-
-function _validate_predictor_corrector_state(::OpenChannelBoundaryData, state::FSIState, context::IMEXContext)
-    metrics = context.metrics
-    _validate_state(state, metrics)
-    all(isfinite, state.V) || throw(ArgumentError("state.V contains non-finite values."))
-    all(iszero, view(state.V, :, 1)) || throw(ArgumentError(
-        "$_PC_NAME: the wall velocity state.V[:, 1] must vanish."
-    ))
-    view(state.U, metrics.Nx + 1, :) == view(state.U, 1, :) || throw(ArgumentError(
-        "$_PC_NAME: the periodic face state.U[Nx + 1, :] must equal state.U[1, :]."
-    ))
-    return nothing
-end
+    _validate_predictor_corrector_state(_pc_boundary(context), state, context)
 
 function _pc_check_compatible(divergence_u, G, context::IMEXContext)
     linf = maximum(abs, divergence_u .- G)
@@ -1197,65 +1001,6 @@ function _pc_check_compatible(divergence_u, G, context::IMEXContext)
 end
 
 # ==============================================================================
-# DIAGNOSTICS
-# ==============================================================================
-
-"""Integrated outward velocity through `Gamma_0` and `Gamma`."""
-function _pc_boundary_velocity_flux(::OpenChannelBoundaryData, ops, U, V, metrics::MeshMetrics)
-    Ny = metrics.Ny
-    return sum(metrics.dx_c[i] * (V[i, Ny + 1] - V[i, 1]) for i in 1:metrics.Nx)
-end
-
-"""Sum of the outward resource fluxes `Phi_f(y)` through `Gamma_0` and `Gamma` at a freeze."""
-function _pc_resource_boundary_outflow(::OpenChannelBoundaryData, ops, freeze, U, V, y, metrics::MeshMetrics)
-    Nx, Ny = metrics.Nx, metrics.Ny
-    D = freeze.diffusivity
-    samples = freeze.samples
-    total = 0.0
-    for i in 1:Nx
-        area = metrics.dx_c[i]
-        if samples.resource_wall !== nothing
-            total += area * D[i, 1] / (metrics.dy_f[1] / 2) * (y[i, 1] - samples.resource_wall[i])
-        end
-        Q = area * V[i, Ny + 1]
-        total += max(Q, 0.0) * y[i, Ny] + min(Q, 0.0) * samples.resource_inflow[i]
-        if samples.resource_outlet !== nothing
-            total += area * D[i, Ny] / (metrics.dy_f[Ny + 1] / 2) * (y[i, Ny] - samples.resource_outlet[i])
-        end
-    end
-    return total
-end
-
-"""
-The outward resource transfers of `_pc_resource_boundary_outflow`, separated
-into the advective transfer through `Gamma` and the diffusive transfers through
-`Gamma_0` and `Gamma`.
-"""
-function _pc_resource_boundary_transfers(::OpenChannelBoundaryData, ops, freeze, U, V, y, metrics::MeshMetrics)
-    Nx, Ny = metrics.Nx, metrics.Ny
-    D = freeze.diffusivity
-    samples = freeze.samples
-    advective = 0.0
-    wall = 0.0
-    outlet = 0.0
-    for i in 1:Nx
-        area = metrics.dx_c[i]
-        if samples.resource_wall !== nothing
-            wall += area * D[i, 1] / (metrics.dy_f[1] / 2) * (y[i, 1] - samples.resource_wall[i])
-        end
-        Q = area * V[i, Ny + 1]
-        advective += max(Q, 0.0) * y[i, Ny] + min(Q, 0.0) * samples.resource_inflow[i]
-        if samples.resource_outlet !== nothing
-            outlet += area * D[i, Ny] / (metrics.dy_f[Ny + 1] / 2) * (y[i, Ny] - samples.resource_outlet[i])
-        end
-    end
-    return (advective = advective, wall = wall, outlet = outlet)
-end
-
-"""Ledger entries specific to a configuration; none for the open channel."""
-_pc_ledger_extras(::OpenChannelBoundaryData, gauge_provisional, gauge_endpoint) = NamedTuple()
-
-# ==============================================================================
 # STEP
 # ==============================================================================
 
@@ -1269,7 +1014,7 @@ function _integrate_step_predictor_corrector!(
     metrics = context.metrics
     ops = context.scheme_operators
     scheme = context.numerics.scheme
-    boundary = scheme.boundary
+    boundary = _pc_boundary(context)
     pc = work.predictor_corrector
     Nx, Ny = metrics.Nx, metrics.Ny
     volume = ops.cell_volume
@@ -1467,7 +1212,7 @@ function _make_velocity_compatible_predictor_corrector!(state::FSIState, context
     all(isfinite, state.V) || throw(ArgumentError("state.V contains non-finite values."))
     _pc_check_incoming_fields(state, work.predictor_corrector)
     G = _pc_growth(state.phi, state.resource, context)
-    b = _pc_inlet_velocity(context.numerics.scheme.boundary, context, t)
+    b = _pc_inlet_velocity(_pc_boundary(context), context, t)
     u_init = _pc_velocity_vector(ops, state.U, state.V)
     n = length(u_init)
     zero_operator = spzeros(Float64, n, n)
@@ -1496,7 +1241,7 @@ function _pc_diagnostic_pressure(phi, psi_p, psi_q, resource, U, V, t::Float64, 
     acceleration = F.E .+ F.Lu
     rhs = ops.D * acceleration .- vec(G_phi) .* vec(F.R) .- vec(G_c) .* resource_rate
     # Inlets: d/dt of the constraint D u + D_P b(t) = G adds D_P db/dt.
-    inlet_rate = _pc_inlet_acceleration(context.numerics.scheme.boundary, context, t)
+    inlet_rate = _pc_inlet_acceleration(_pc_boundary(context), context, t)
     inlet_rate === nothing || (rhs = rhs .+ ops.D_prescribed * inlet_rate)
     pressure = _pc_pressure_solve(ops, rhs, acceleration, (vec(G_phi) .* vec(F.R), vec(G_c) .* resource_rate))
     return reshape(pressure, metrics.Nx, metrics.Ny)
@@ -1547,7 +1292,7 @@ function diagnostic_pressure(state::FSIState, t::Real, context::IMEXContext, wor
     isfinite(t) || throw(ArgumentError("t must be finite."))
     _validate_predictor_corrector_state(state, context)
     _pc_check_incoming_fields(state, work.predictor_corrector)
-    _pc_check_inlet_state(context.numerics.scheme.boundary, state.U, state.V, Float64(t), context)
+    _pc_check_inlet_state(_pc_boundary(context), state.U, state.V, Float64(t), context)
     psi_p, psi_q, _ = _pc_current_psi(work.predictor_corrector, state)
     return _pc_diagnostic_pressure(
         copy(state.phi), copy(psi_p), copy(psi_q), copy(state.resource),
@@ -1573,8 +1318,8 @@ time `t`:
 with `m = W c`. The returned named tuple contains `G`, `R`, `Jp`, `Jq`, the
 sparse resource operator `A` and load `s` (in mass form), the explicit
 acceleration `E`, the homogeneous viscous operator `L` and the velocity vector
-`u` (in the layout of `OpenChannelOperators`, or of `ClassifiedBoundaryOperators`
-for a closed or partially open domain, whose `E` includes the affine viscous
+`u` (in the layout of `ClassifiedBoundaryOperators`, which for the open
+channel is that of `OpenChannelOperators`; `E` includes the affine viscous
 load of the wall velocities and, with openings, the rows and traction loads of
 their faces), the cell viscosities `nu`, and the static operators `D`, `H`,
 `cell_volume` and `velocity_mass`. Boundary data are sampled at `t`; the

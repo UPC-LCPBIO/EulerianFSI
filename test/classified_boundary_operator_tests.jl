@@ -737,47 +737,6 @@ end
     end
 end
 
-@testset "Classified operators: the scheme runs bitwise with the classified channel operators" begin
-    # A predictor-corrector context whose channel operators are assembled by the
-    # classified layer reproduces the standard trajectory bitwise.
-    N = 5
-    grid = generate_grid(1.0, 1.0, N, N; stretch_x=:uniform, stretch_y=:uniform)
-    metrics = build_mesh_metrics(grid; periodic_x=true, periodic_y=false)
-    boundary = OpenChannelBoundaryData(phi_inflow=0.2, resource_inflow=0.9, outlet_pressure=(x, t) -> 0.1 * sin(2pi * x) + t)
-    models = FSIModels(growth_source=SaturatingResourceGrowth(0.5, 1.0), viscosity=HarmonicPhaseViscosity(0.1, 0.5),
-                       diffusivity=HarmonicPhaseDiffusivity(0.05, 0.025), resource_consumption=SaturatingResourceConsumption(0.3, 1.0),
-                       elastic_stress=LinearInternalTensorStress(0.5), phase_field_method=PirozzoliUWCDIPhaseField(N))
-    numerics = IMEXNumerics(scheme=StructurePreservingPredictorCorrector(boundary=boundary))
-    reference = build_imex_context(metrics, models; numerics=numerics)
-    c = build_classified_operators(ClassifiedMACGeometry(metrics; bottom=:wall, top=:pressure))
-    injected_ops = OpenChannelMACOperators{Float64}(OpenChannelGeometry(metrics), c.D, c.H, c.velocity_mass,
-                                                    c.cell_volume, c.X, c.Y, c.S, c.corner_weight)
-    injected = IMEXContext(reference.metrics, reference.bcs, reference.models, reference.numerics,
-                           nothing, nothing, injected_ops)
-    xc, yc = grid.x_p, grid.y_p
-    function state()
-        phi = [0.5 + 0.45 * tanh((0.3 - hypot(x - 0.5, y - 0.4)) / 0.1) for x in xc, y in yc]
-        c0 = [1.0 + 0.2 * cos(2pi * x) * y for x in xc, y in yc]
-        U = [0.2 * sin(2pi * (i - 1) / N) * cos(pi * yc[j]) for i in 1:(N + 1), j in 1:N]
-        U[N + 1, :] .= U[1, :]
-        V = [j == 1 ? 0.0 : 0.1 * sin(2pi * xc[i]) * (j - 1) / N for i in 1:N, j in 1:(N + 1)]
-        return FSIState(U, V, phi, c0, ones(N, N), ones(N, N), zeros(N, N))
-    end
-    runs = map((reference, injected)) do context
-        s = state()
-        work = allocate_imex_workspace(metrics)
-        make_velocity_compatible!(s, context, work)
-        reports = [integrate_step!(s, (k - 1) * 0.01, 0.01, context, work) for k in 1:3]
-        (s, reports, diagnostic_pressure(s, 0.03, context, work))
-    end
-    for name in fieldnames(FSIState)
-        @test isequal(getfield(runs[1][1], name), getfield(runs[2][1], name))
-    end
-    @test isequal(runs[1][3], runs[2][3])
-    @test all(isequal(getfield(a, f), getfield(b, f)) for (a, b) in zip(runs[1][2], runs[2][2])
-              for f in fieldnames(PredictorCorrectorStepReport))
-end
-
 # ------------------------------------------------------------------------------
 # Saddle-point systems and the pressure gauge
 # ------------------------------------------------------------------------------

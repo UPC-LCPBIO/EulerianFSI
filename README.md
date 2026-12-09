@@ -43,7 +43,9 @@ constraint `∇·u = G(ϕ, c)`.
   walls with tangential data, velocity inlets and pressure faces on any side,
   with a weighted pressure gauge for closed domains. They are verified
   algebraically and reproduce the open-channel operators bitwise. The
-  predictor-corrector uses them for closed and partially open domains.
+  predictor-corrector uses them for every configuration: the open channel is
+  evaluated as a partially open domain with one opening over its whole top
+  side.
 
 ## Installation
 

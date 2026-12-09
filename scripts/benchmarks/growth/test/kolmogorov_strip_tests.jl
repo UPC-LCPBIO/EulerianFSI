@@ -1,6 +1,6 @@
 using Test
 using EulerianFSI
-using EulerianFSI.OpenChannelOperators
+using EulerianFSI.ClassifiedBoundaryOperators
 
 # Kolmogorov-type flow on the open strip: laminar states, restart of the
 # precursor, insertion of a solid and the continuation controls.
@@ -52,7 +52,7 @@ end
     context0 = build_imex_context(sim.metrics, unforced; numerics=sim.context.numerics)
     F = predictor_corrector_tendencies(zeros(N, N), zeros(N, N), zeros(N, N), sim.state.resource, Ul, Vl, 0.0, context0)
     Fx, Fy = zeros(N + 1, N), zeros(N, N + 1)
-    open_channel_velocity_arrays!(Fx, Fy, context0.scheme_operators, -(F.E .+ F.L * F.u))
+    classified_velocity_arrays!(Fx, Fy, context0.scheme_operators, -(F.E .+ F.L * F.u))
     Fx[N + 1, :] .= Fx[1, :]
     balanced = FSIModels(growth_source=m.growth_source, resource_consumption=m.resource_consumption,
                          viscosity=m.viscosity, diffusivity=m.diffusivity, elastic_stress=m.elastic_stress,

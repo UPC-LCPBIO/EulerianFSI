@@ -2,6 +2,7 @@ using Test
 using LinearAlgebra
 using EulerianFSI
 using EulerianFSI.OpenChannelOperators
+using EulerianFSI.ClassifiedBoundaryOperators
 using EulerianFSI.LogStructureTensor
 
 # The predictor-corrector on x-periodic rectangles [0, Lx] x [0, Ly] with
@@ -72,7 +73,7 @@ end
 @testset "Predictor-corrector: the x-periodic rectangle gate" begin
     models = _rect_models(1 / 6)
     numerics = IMEXNumerics(scheme=StructurePreservingPredictorCorrector())
-    accepted(m) = build_imex_context(m, models; numerics=numerics).scheme_operators isa OpenChannelMACOperators
+    accepted(m) = build_imex_context(m, models; numerics=numerics).scheme_operators isa ClassifiedMACOperators
     refused(m) = try
         build_imex_context(m, models; numerics=numerics)
         false
@@ -187,9 +188,9 @@ function _rect_order_study(Lx, Ly, Nx, Ny; T=0.008, counts=(8, 16, 32))
     growth(phi, c) = _RTI._pc_growth(phi, c, context)
     Ug = [0.07 * sin(2pi * x / Lx + 0.3) * (1 + y) for x in grid.x_u, y in grid.y_p]
     Vg = [0.05 * cos(2pi * x / Lx) * y for x in grid.x_p, y in grid.y_v]
-    v0 = P * open_channel_velocity_vector(ops, Ug, Vg)
+    v0 = P * classified_velocity_vector(ops, Ug, Vg)
     u0 = v0 .+ B * vec(growth(phi0, c0))
-    arrays(u) = open_channel_velocity_arrays!(zeros(Nx + 1, Ny), zeros(Nx, Ny + 1), ops, u)
+    arrays(u) = classified_velocity_arrays!(zeros(Nx + 1, Ny), zeros(Nx, Ny + 1), ops, u)
 
     function reduced(z, t)
         phi = reshape(z[1:m], Nx, Ny)

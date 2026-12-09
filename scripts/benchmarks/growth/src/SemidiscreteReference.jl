@@ -42,16 +42,13 @@ function semidiscrete_fsi_state(z::SemidiscreteState)
     return FSIState(copy(z.U), copy(z.V), copy(z.phi), copy(z.resource), sxx, syy, sxy)
 end
 
-# Velocity layout and pressure operator of the scheme's operators: the open
-# channel and the partially open domains of the classified operators (D H
-# invertible), and the closed domains (D H singular with the constants as
-# kernel; mean-zero gauge).
-_reference_velocity_vector(ops::OpenChannelMACOperators, U, V) = open_channel_velocity_vector(ops, U, V)
+# Velocity layout and pressure operator of the scheme's operators, the
+# classified operators of every configuration: the open channel and the
+# partially open domains (D H invertible), and the closed domains (D H
+# singular with the constants as kernel; mean-zero gauge).
 _reference_velocity_vector(ops::ClassifiedMACOperators, U, V) = classified_velocity_vector(ops, U, V)
-_reference_velocity_arrays!(U, V, ops::OpenChannelMACOperators, u) = open_channel_velocity_arrays!(U, V, ops, u)
 _reference_velocity_arrays!(U, V, ops::ClassifiedMACOperators, u) = classified_velocity_arrays!(U, V, ops, u)
 
-_is_closed(ops::OpenChannelMACOperators) = false
 _is_closed(ops::ClassifiedMACOperators) = isempty(ops.pressure_faces)
 
 """

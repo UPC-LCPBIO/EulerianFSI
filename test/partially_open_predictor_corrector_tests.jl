@@ -452,7 +452,8 @@ end
 @testset "Partially open domains: the strip is a partially open domain" begin
     # A channel periodic in x with a wall at y = 0 and an opening over the
     # whole side y = Ly: the same discrete scheme as OpenChannelBoundaryData,
-    # with time-dependent inflow, pressure and Dirichlet data, a source and
+    # which the scheme evaluates as this partially open domain, with
+    # time-dependent inflow, pressure and Dirichlet data, a source and
     # backflow, through a forced rejection.
     sigma = _po_sigma(0.04, -0.03)
     phi_in(x, t) = 0.2 + 0.1 * sin(2pi * x)
@@ -508,18 +509,13 @@ end
          pressure=diagnostic_pressure(state, t, context, work))
     end
     a, b = runs
-    @test a.ops isa EulerianFSI.OpenChannelOperators.OpenChannelMACOperators && b.ops isa ClassifiedMACOperators
+    @test a.ops isa ClassifiedMACOperators && b.ops isa ClassifiedMACOperators
+    @test all(isequal(getfield(a.ops, f), getfield(b.ops, f)) for f in (:D, :H, :X, :Y, :S, :velocity_mass, :cell_volume))
     @test a.inflow > 0 && a.rejected > 0
     @test _po_same(a.state, b.state)
     @test isequal(a.pressure, b.pressure)
     for (ra, rb) in zip(a.reports, b.reports)
-        @test isequal(ra.ledger, rb.ledger)
-        for f in fieldnames(PredictorCorrectorStepReport)
-            f in (:ledger, :resource_balance_defect) && continue
-            @test isequal(getfield(ra, f), getfield(rb, f))
-        end
-        # The resource defect sums the same transfers in another order.
-        @test abs(ra.resource_balance_defect - rb.resource_balance_defect) <= 1e-15
+        @test all(isequal(getfield(ra, f), getfield(rb, f)) for f in fieldnames(PredictorCorrectorStepReport))
     end
 end
 

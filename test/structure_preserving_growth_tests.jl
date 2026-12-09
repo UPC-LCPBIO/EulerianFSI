@@ -6,6 +6,7 @@ using EulerianFSI.Operators: divergence, velocity_gradient
 using EulerianFSI.TransportConstitutive: resource_sink!
 using EulerianFSI.GrowthModels: growth_source!
 using EulerianFSI.OpenChannelOperators
+using EulerianFSI.ClassifiedBoundaryOperators
 using EulerianFSI.ResourceTransport: assemble_resource_mass_operator
 
 # Statements verified here are of two kinds. Exact-arithmetic identities of the
@@ -633,6 +634,18 @@ end
 
 const _TI = EulerianFSI.TimeIntegrationIMEX
 
+# Samples of the open-channel data at time t, through the evaluation of the
+# scheme: the open channel as a partially open domain with one opening over
+# the whole side y = Ly.
+function _channel_samples(boundary, metrics, t)
+    ops = build_classified_operators(ClassifiedMACGeometry(metrics; bottom=:wall, top=:pressure))
+    samples = _TI._classified_samples(_TI._partially_open_channel(boundary, metrics), ops, metrics, t)
+    top = samples.openings.top
+    return (outlet_pressure = top.pressure, phi_inflow = top.phi, psi_p_inflow = top.psi_p, psi_q_inflow = top.psi_q,
+            resource_inflow = top.resource, resource_wall = samples.resource_dirichlet.bottom,
+            resource_outlet = samples.resource_dirichlet.top)
+end
+
 @testset "Open-channel boundary data: validation and canonical boundary conditions" begin
     # Defaults: p_Gamma = 0, phi_in = 0, sigma_in = I, c_in = 0, zero
     # diffusive resource flux on both boundaries.
@@ -671,7 +684,7 @@ const _TI = EulerianFSI.TimeIntegrationIMEX
     sheared = OpenChannelBoundaryData(sigma_inflow=(xx=s, yy=s, xy=1.0))
     N = 4
     _, metrics = _channel_metrics(N)
-    samples = _TI._open_channel_samples(sheared, metrics, 0.0)
+    samples = _channel_samples(sheared, metrics, 0.0)
     @test all(samples.psi_p_inflow .≈ 0.0)
     @test all(samples.psi_q_inflow .≈ asinh(1.0))
     @test all(sigma_from_psi(samples.psi_p_inflow[1], samples.psi_q_inflow[1]) .≈ (s, s, 1.0))
@@ -680,9 +693,9 @@ end
 @testset "Open-channel boundary data: number, vector and callable forms" begin
     N = 5
     grid, metrics = _channel_metrics(N)
-    # Callable data are evaluated at the column centres, accumulated from the
-    # cell widths with the origin at x = 0.
-    x = _TI._column_centres(metrics)
+    # Callable data are evaluated at the column centres, the midpoints of the
+    # grid lines accumulated from the cell widths with the origin at x = 0.
+    x = _TI._cell_centres(_TI._grid_lines(metrics.dx_c))
     @test x ≈ grid.x_p rtol=4 * eps(Float64)
     t = 0.3
     p(x, t) = sin(2pi * x) + t
@@ -698,23 +711,23 @@ end
     vector = OpenChannelBoundaryData(outlet_pressure=p.(x, t), phi_inflow=phi.(x, t),
         sigma_inflow=(xx=sxx.(x, t), yy=syy.(x, t), xy=sxy.(x, t)), resource_inflow=c.(x, t),
         resource_wall=Dirichlet(2 .+ x), resource_outlet=Dirichlet(c.(x, t)))
-    a = _TI._open_channel_samples(callable, metrics, t)
-    b = _TI._open_channel_samples(vector, metrics, t)
+    a = _channel_samples(callable, metrics, t)
+    b = _channel_samples(vector, metrics, t)
     @test a == b
     @test a.outlet_pressure ≈ p.(x, t) rtol=1e-14
     @test a.psi_p_inflow ≈ r .* cos.(2pi .* x) atol=1e-12
     @test a.psi_q_inflow ≈ r .* sin.(2pi .* x) atol=1e-12
     constant = OpenChannelBoundaryData(outlet_pressure=0.2, phi_inflow=0.3, resource_inflow=1.5)
-    @test _TI._open_channel_samples(constant, metrics, t) ==
-          _TI._open_channel_samples(OpenChannelBoundaryData(outlet_pressure=fill(0.2, N), phi_inflow=(x, t) -> 0.3,
-                                                            resource_inflow=fill(1.5, N)), metrics, t)
+    @test _channel_samples(constant, metrics, t) ==
+          _channel_samples(OpenChannelBoundaryData(outlet_pressure=fill(0.2, N), phi_inflow=(x, t) -> 0.3,
+                                                   resource_inflow=fill(1.5, N)), metrics, t)
     # Callable data are validated at every evaluation.
     late = OpenChannelBoundaryData(phi_inflow=(x, t) -> t > 1 ? 1.2 : 0.5)
-    @test _TI._open_channel_samples(late, metrics, 0.5).phi_inflow == fill(0.5, N)
-    @test_throws ArgumentError _TI._open_channel_samples(late, metrics, 2.0)
+    @test _channel_samples(late, metrics, 0.5).phi_inflow == fill(0.5, N)
+    @test_throws ArgumentError _channel_samples(late, metrics, 2.0)
     drift = OpenChannelBoundaryData(sigma_inflow=(xx=(x, t) -> 1.0 + t, yy=1.0, xy=0.0))
-    @test_throws ArgumentError _TI._open_channel_samples(drift, metrics, 0.1)
-    @test_throws DimensionMismatch _TI._open_channel_samples(OpenChannelBoundaryData(phi_inflow=fill(0.1, N + 1)), metrics, 0.0)
+    @test_throws ArgumentError _channel_samples(drift, metrics, 0.1)
+    @test_throws DimensionMismatch _channel_samples(OpenChannelBoundaryData(phi_inflow=fill(0.1, N + 1)), metrics, 0.0)
 end
 
 @testset "Open-channel boundary data: conflicting boundary conditions are refused" begin
@@ -830,11 +843,15 @@ end
     grid, metrics, context, work = _pc_setup(N)
     @test context.projection_system === nothing
     @test context.velocity_gradients === nothing
-    @test context.scheme_operators isa OpenChannelMACOperators
+    # The open channel is assembled by the classified operators: walls at
+    # y = 0 and pressure faces at y = Ly.
+    @test context.scheme_operators isa ClassifiedMACOperators
+    @test all(==(:wall), context.scheme_operators.geometry.bottom)
+    @test all(==(:pressure), context.scheme_operators.geometry.top)
     numerics = context.numerics
     models = context.models
     bcs = context.bcs
-    @test build_imex_context(metrics, bcs, models; numerics=numerics).scheme_operators isa OpenChannelMACOperators
+    @test build_imex_context(metrics, bcs, models; numerics=numerics).scheme_operators isa ClassifiedMACOperators
     @test_throws ArgumentError build_imex_context(metrics, models; numerics=IMEXNumerics())
 
     # Geometry outside the verified configuration.
@@ -845,6 +862,10 @@ end
     refuse(build_mesh_metrics(generate_grid(1.0, 2.0, N, N); periodic_x=true, periodic_y=false))
     refuse(build_mesh_metrics(generate_grid(1.0, 1.0, N, N); periodic_x=false, periodic_y=false))
     refuse(build_mesh_metrics(generate_grid(1.0, 1.0, 2, 2); periodic_x=true, periodic_y=false))
+    # Vector data of the wrong length are refused when the context is built.
+    wrong = IMEXNumerics(scheme=StructurePreservingPredictorCorrector(
+        boundary=OpenChannelBoundaryData(outlet_pressure=zeros(N - 1))))
+    @test_throws DimensionMismatch build_imex_context(metrics, models; numerics=wrong)
     # Other boundary conditions.
     px = Periodic()
     lid = FSIBoundaryConditions(BoundaryConditionSetup(px, px, Dirichlet(0.0), Dirichlet(1.0)),
@@ -870,7 +891,7 @@ end
     @test_throws ArgumentError build_imex_context(metrics, models;
         numerics=IMEXNumerics(scheme=scheme, structure_extension=GeometricStructureExtension(1.0)))
     # alpha = 1 is admissible.
-    @test build_imex_context(metrics, _pc_models(N; alpha=1.0); numerics=numerics).scheme_operators isa OpenChannelMACOperators
+    @test build_imex_context(metrics, _pc_models(N; alpha=1.0); numerics=numerics).scheme_operators isa ClassifiedMACOperators
 
     # Invalid times and steps are refused before the state is accessed.
     state = _pc_state(grid, N)
@@ -898,11 +919,11 @@ end
     grid, metrics, context, work = _pc_setup(N)
     ops = context.scheme_operators
     state = _pc_state(grid, N)
-    u_init = open_channel_velocity_vector(ops, state.U, state.V)
+    u_init = classified_velocity_vector(ops, state.U, state.V)
     correction = copy(work.correction)
     history = copy(work.structure_preserving.potential_history)
     result = make_velocity_compatible!(state, context, work)
-    u0 = open_channel_velocity_vector(ops, state.U, state.V)
+    u0 = classified_velocity_vector(ops, state.U, state.V)
     G0 = zeros(N, N)
     growth_source!(G0, context.models.growth_source, state.phi, state.resource)
     @test result.constraint_linf <= 1e-13
@@ -969,11 +990,21 @@ end
         end
     end
     expected = vcat(vec(Eu), vec(Ev))
-    E = _TI._pc_explicit_acceleration(phi, p, q, G, nu, U, V, 0.0, pG, context)
+    # The explicit acceleration of the scheme at the outlet datum pG: the open
+    # channel evaluated as a partially open domain, with the velocity
+    # conditions of the evaluation and no wall load.
+    boundary = OpenChannelBoundaryData(outlet_pressure=pG)
+    ops = context.scheme_operators
+    samples = _TI._classified_samples(_TI._partially_open_channel(boundary, metrics), ops, metrics, 0.0)
+    bc_U, bc_V = _TI._classified_velocity_conditions(samples, metrics)
+    pressure_context = build_imex_context(metrics, context.models;
+        numerics=IMEXNumerics(scheme=StructurePreservingPredictorCorrector(boundary=boundary)))
+    E = _TI._pc_classified_explicit_acceleration(phi, p, q, G, nu, U, V, 0.0, bc_U, bc_V, zeros(length(expected)),
+                                                 samples.openings, pressure_context)
     @test maximum(abs, E .- expected) <= 1e-12 * maximum(abs, expected)
 
     # Cell-centred velocity gradient of the log kinematics (appendix A.1).
-    du_dx, du_dy, dv_dx, dv_dy = velocity_gradient(U, V, metrics, context.bcs.U, context.bcs.V)
+    du_dx, du_dy, dv_dx, dv_dy = velocity_gradient(U, V, metrics, bc_U, bc_V)
     for j in 1:N, i in 1:N
         @test du_dx[i, j] ≈ (Um(i + 1, j) - Um(i, j)) / h atol=1e-12
         @test dv_dy[i, j] ≈ (Vm(i, j) - Vm(i, j - 1)) / h atol=1e-12
@@ -1427,7 +1458,7 @@ end
     growth(phi, c) = _TI._pc_growth(phi, c, context)
     v0 = P * (0.07 .* sin.((0:2m-1) .+ 0.7))
     u0 = v0 .+ B * vec(growth(phi0, c0))
-    arrays(u) = open_channel_velocity_arrays!(zeros(N + 1, N), zeros(N, N + 1), ops, u)
+    arrays(u) = classified_velocity_arrays!(zeros(N + 1, N), zeros(N, N + 1), ops, u)
 
     function reduced(z, t)
         phi = reshape(z[1:m], N, N)

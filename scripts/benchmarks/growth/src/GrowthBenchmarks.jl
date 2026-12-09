@@ -23,7 +23,6 @@ using ForwardDiff
 using TOML
 
 using EulerianFSI
-using EulerianFSI.OpenChannelOperators
 using EulerianFSI.ClassifiedBoundaryOperators
 using EulerianFSI.LogStructureTensor
 using EulerianFSI.StructureTensor: structure_tensor_diagnostics
