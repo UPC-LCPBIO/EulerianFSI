@@ -314,7 +314,8 @@ end
 
 raw"""
     StructurePreservingPredictorCorrector(; boundary=OpenChannelBoundaryData(),
-                                          cfl_max=1.0, max_rejections=30)
+                                          cfl_max=1.0, max_rejections=30,
+                                          fluid_only=false)
 
 Linearly implicit predictor-corrector for an x-periodic channel
 `[0, Lx] x [0, Ly]` with a no-slip wall `Gamma_0` at `y = 0` and an open
@@ -402,12 +403,17 @@ definite tensors that are unimodular to rounding.
 
 Passive elastic memory. Where `phi = 0` the logarithm `Psi` is still
 transported and stretched by the velocity of the fluid. It carries no stress
-there (the elastic stress is proportional to `phi`), but it accumulates the
-deformation history of the fluid without bound, and where a diffuse tail of
-the indicator (`0 < phi << 1`) overlaps a region of large `|Psi|` the stress
-can become large. This is a property of the model and its discretization,
-observed in long runs of lid-driven cavities; the scheme adds no extension,
-relaxation or other modification of `Psi` in the fluid.
+there (the elastic stress is proportional to `phi`), but it records the
+deformation history of the fluid, which nothing bounds in general: a
+sustained stretching history drives `|Psi|` without bound (linearly in time in
+a steady extensional flow, like `log t` along the closed streamlines of a
+steady recirculation with differential rotation), while other histories, such
+as a rigid rotation or a deformation that is later reversed, leave it
+bounded. Where a diffuse tail of the indicator (`0 < phi << 1`)
+overlaps a region of large `|Psi|` the stress can become large. This is a
+property of the model and its discretization, observed in long runs of
+lid-driven cavities; the scheme adds no extension, relaxation or other
+modification of `Psi` in the fluid.
 
 Closures and dimensionless groups. Each group enters exactly once, through
 its closure:
@@ -581,22 +587,50 @@ corresponding rounding allowance. External elastic tensors must be symmetric
 positive definite and unimodular to rounding. No field is clipped or
 normalized. The computed entries of `exp(Psi)` lose relative accuracy as
 `|Psi|` grows (see `PredictorCorrectorStepReport`).
+
+Fluid-only configuration. With `fluid_only = true` the scheme advances a
+fluid that contains no solid, such as the precursor of a flow into which a
+solid is inserted later. It is valid only when the indicator vanishes
+identically and no solid enters: the state must have `phi = 0` and
+`sigma = I` exactly (refused otherwise, by the step and by
+`make_velocity_compatible!`), every evaluation must see `phi = 0`, inflow
+indicator `phi_in = 0` on every opening and inlet (static data are checked
+when the context is built, callable data at every evaluation), zero growth
+rate and zero consumption coefficient; any departure raises an
+`ArgumentError` and nothing is committed. The steps, operators and solvers
+are those above, with the tendency of `Psi` set to zero: `Psi = 0` and
+`B = I` throughout, so the reported `r_max` is zero.
+
+Under these conditions the indicator, resource and velocity are those of the
+complete scheme started from the same state, as long as the complete scheme
+remains admissible: with `phi = 0` the elastic stress `phi (exp(Psi) - I)/Ca`
+of the complete scheme is a zero for every finite `Psi`, and `Psi` enters no
+other term of the stages of `phi`, `c` and `u` (the growth rate, the
+consumption, the resource operator, the viscosity, the Courant tests and
+`theta` do not depend on it). The two trajectories agree bitwise up to the
+signs of exact zeros. The complete scheme also carries the passive logarithm
+of the fluid (see "Passive elastic memory"), which has no effect on the flow
+and is discarded when a solid is inserted with `B = I`; the fluid-only
+configuration does not compute it, and its runs cannot stop on the
+admissibility of a tensor that carries no stress.
 """
 struct StructurePreservingPredictorCorrector{B<:PredictorCorrectorBoundaryData}
     boundary::B
     cfl_max::Float64
     max_rejections::Int
+    fluid_only::Bool
 
     function StructurePreservingPredictorCorrector(;
         boundary::PredictorCorrectorBoundaryData = OpenChannelBoundaryData(),
         cfl_max::Real = 1.0,
         max_rejections::Integer = 30,
+        fluid_only::Bool = false,
     )
         (isfinite(cfl_max) && 0 < cfl_max <= 1) || throw(ArgumentError(
             "cfl_max must be finite and lie in (0, 1]."
         ))
         max_rejections >= 0 || throw(ArgumentError("max_rejections must be non-negative."))
-        return new{typeof(boundary)}(boundary, Float64(cfl_max), Int(max_rejections))
+        return new{typeof(boundary)}(boundary, Float64(cfl_max), Int(max_rejections), fluid_only)
     end
 end
 
@@ -772,8 +806,52 @@ end
 function _build_predictor_corrector_context(metrics, bcs, models, numerics)
     _validate_predictor_corrector_configuration(metrics, bcs, models, numerics)
     boundary = _pc_evaluated_boundary(numerics.scheme.boundary, metrics)
+    numerics.scheme.fluid_only && _validate_fluid_only_data(boundary)
     operators = _build_predictor_corrector_operators(boundary, metrics)
     return IMEXContext(metrics, bcs, models, numerics, nothing, nothing, operators)
+end
+
+# ------------------------------------------------------------------------------
+# Fluid-only configuration
+# ------------------------------------------------------------------------------
+
+_fluid_only_refusal(what) = ArgumentError(
+    "$_PC_NAME with fluid_only = true: $what. The fluid-only configuration requires phi = 0 and sigma = I in the " *
+    "state, phi_in = 0 on every opening and inlet, and vanishing growth and consumption."
+)
+
+"""Static inflow indicators of the openings and inlets must vanish; callable ones are checked at every evaluation."""
+function _validate_fluid_only_data(boundary)
+    for (side, opening) in pairs(_classified_openings(boundary))
+        opening === nothing && continue
+        data = opening.phi_inflow
+        (_is_static(data) && !all(iszero, _static_values(data))) &&
+            throw(_fluid_only_refusal("the $side opening carries the inflow indicator $data"))
+    end
+    return nothing
+end
+
+"""The state of a fluid-only step: `phi = 0` and `sigma = I` exactly."""
+function _pc_check_fluid_state(state::FSIState)
+    all(iszero, state.phi) || throw(_fluid_only_refusal("the state has a nonzero indicator (maximum $(maximum(abs, state.phi)))"))
+    (all(==(1.0), state.sigma_xx) && all(==(1.0), state.sigma_yy) && all(iszero, state.sigma_xy)) ||
+        throw(_fluid_only_refusal("the structural tensor of the state is not the identity"))
+    return nothing
+end
+
+"""The quantities of a fluid-only evaluation that must vanish: `phi`, `phi_in`, `G` and the consumption."""
+function _pc_check_fluid_evaluation(phi, samples, G, consumption, t::Float64)
+    all(iszero, phi) || throw(_fluid_only_refusal("an evaluation at t = $t has a nonzero indicator"))
+    if samples.openings !== nothing
+        for side in (:bottom, :top, :left, :right)
+            opening = getfield(samples.openings, side)
+            (opening === nothing || all(iszero, opening.phi)) ||
+                throw(_fluid_only_refusal("the inflow indicator of the $side opening is nonzero at t = $t"))
+        end
+    end
+    all(iszero, G) || throw(_fluid_only_refusal("the growth rate is nonzero at t = $t"))
+    all(iszero, consumption) || throw(_fluid_only_refusal("the consumption coefficient is nonzero at t = $t"))
+    return nothing
 end
 
 """
@@ -1020,6 +1098,7 @@ function _integrate_step_predictor_corrector!(
     volume = ops.cell_volume
 
     _validate_predictor_corrector_state(state, context)
+    scheme.fluid_only && _pc_check_fluid_state(state)
     _pc_check_incoming_fields(state, pc)
     _pc_check_inlet_state(boundary, state.U, state.V, t, context)
     psi_p_n, psi_q_n, reconstructed = _pc_current_psi(pc, state)
@@ -1210,6 +1289,7 @@ function _make_velocity_compatible_predictor_corrector!(state::FSIState, context
     ops = context.scheme_operators
     _validate_state(state, metrics)
     all(isfinite, state.V) || throw(ArgumentError("state.V contains non-finite values."))
+    context.numerics.scheme.fluid_only && _pc_check_fluid_state(state)
     _pc_check_incoming_fields(state, work.predictor_corrector)
     G = _pc_growth(state.phi, state.resource, context)
     b = _pc_inlet_velocity(_pc_boundary(context), context, t)

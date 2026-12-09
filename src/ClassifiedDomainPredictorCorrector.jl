@@ -295,25 +295,31 @@ function _pc_freeze(boundary::ClassifiedDomainBoundaryData, phi, psi_p, psi_q, r
 
     R = phase_field_rhs(models.phase_field_method, U, V, phi, divergence_u, metrics, bc_phi)
 
-    du_dx, du_dy, dv_dx, dv_dy = velocity_gradient(U, V, metrics, bc_U, bc_V)
-    transport_p = log_tensor_advection(psi_p, U, V, metrics, bc_p)
-    transport_q = log_tensor_advection(psi_q, U, V, metrics, bc_q)
+    # The log tensor: transport and exact kinematics, or no tendency in the
+    # fluid-only configuration (Psi = 0 throughout).
+    fluid_only = context.numerics.scheme.fluid_only
     Jp = zeros(Float64, Nx, Ny)
     Jq = zeros(Float64, Nx, Ny)
-    @inbounds for k in eachindex(G)
-        spherical = 0.5 * G[k]
-        kp, kq = log_kinematic_tendency(
-            Float64(psi_p[k]), Float64(psi_q[k]),
-            du_dx[k] - spherical, du_dy[k], dv_dx[k], dv_dy[k] - spherical,
-        )
-        Jp[k] = transport_p[k] + psi_p[k] * divergence_u[k] + kp
-        Jq[k] = transport_q[k] + psi_q[k] * divergence_u[k] + kq
+    if !fluid_only
+        du_dx, du_dy, dv_dx, dv_dy = velocity_gradient(U, V, metrics, bc_U, bc_V)
+        transport_p = log_tensor_advection(psi_p, U, V, metrics, bc_p)
+        transport_q = log_tensor_advection(psi_q, U, V, metrics, bc_q)
+        @inbounds for k in eachindex(G)
+            spherical = 0.5 * G[k]
+            kp, kq = log_kinematic_tendency(
+                Float64(psi_p[k]), Float64(psi_q[k]),
+                du_dx[k] - spherical, du_dy[k], dv_dx[k], dv_dy[k] - spherical,
+            )
+            Jp[k] = transport_p[k] + psi_p[k] * divergence_u[k] + kp
+            Jq[k] = transport_q[k] + psi_q[k] * divergence_u[k] + kq
+        end
     end
 
     diffusivity = zeros(Float64, Nx, Ny)
     diffusivity_field!(diffusivity, models.diffusivity, phi, metrics)
     consumption = zeros(Float64, Nx, Ny)
     consumption_coefficient!(consumption, models.resource_consumption, phi, resource, metrics)
+    fluid_only && _pc_check_fluid_evaluation(phi, samples, G, consumption, t)
     A, s = assemble_classified_resource_operator(
         ops, U, V, diffusivity, consumption;
         inflow=samples.resource_inflow,

@@ -515,6 +515,38 @@ make_velocity_compatible!(state, context, workspace; t=t0)   # imposes b(t0) on 
   event falls within its step. The order is checked numerically against a
   semi-discrete reference.
 
+### Fluid-only configuration
+
+`StructurePreservingPredictorCorrector(; boundary, fluid_only=true)` selects
+the fluid-only configuration of the same scheme, for flows without growing
+material, such as the precursor of a run into which a solid is inserted
+later. It requires, and checks:
+
+- `ϕ = 0` and `σ = I` exactly in the incoming state (initialization and every
+  step);
+- inflow indicators `ϕ_in = 0` on every opening and inlet (static data when
+  the context is built, functions at every evaluation that samples them);
+- a vanishing growth rate and consumption coefficient at every evaluation.
+
+Any departure is refused with an `ArgumentError` before anything is
+committed. The configuration skips the transport and kinematics of the log
+tensor and keeps `Ψ = 0`, `σ = I`. Every other operator and stage is that of
+the complete scheme.
+
+Under these conditions the complete scheme gives `R = 0`, `G = 0` and zero
+consumption, and its elastic stress `ϕ c_e (exp Ψ − I)` vanishes for every
+`Ψ`. The log tensor then enters no equation of the velocity, the indicator or
+the resource. The two configurations therefore produce the same velocity,
+resource, indicator, diagnostic pressure and balance ledgers, step by step
+and through rejections: bitwise, up to the signs of exact zeros. The
+complete scheme also carries the passive log tensor of the fluid, which the
+fluid-only configuration does not. A solid is inserted by a new simulation
+with the complete scheme from the fluid-only state, with `B = I` in the
+solid. The tests check this equivalence on the open channel with a
+Kolmogorov force, a closed cavity, an open cavity with inflow through its
+aperture and a channel with a time-dependent inlet, together with the
+refusals, exact restarts and the continuation after insertion.
+
 ### Established properties
 
 These properties hold for the accepted configurations (with the changes
