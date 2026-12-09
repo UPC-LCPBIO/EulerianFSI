@@ -207,15 +207,36 @@ end
     # mixture outflow of a stage differs from its production by
     # <1, D u + D_P b - G>_W, at most |Omega| times the constraint residual of
     # the stage velocity (the incoming, provisional and new velocity); one
-    # step of this run has a provisional residual of 4.7e-11.
+    # step of this run has a provisional residual of 4.7e-11. That tolerance
+    # depends on the residual, so the accuracy of the linear solves is
+    # assessed separately: the residual of every accepted velocity is
+    # recomputed from the committed state with the public operators, and it
+    # is bounded absolutely and relative to the cellwise scale
+    # sum_f |D_Kf| |u_f| + |G_K| of the terms it cancels.
     p = _channel(configuration="growing", Ny=16, drive="velocity")
     sim, init = GBC.build_channel_obstruction(p)
     inlet = copy(sim.state.U[1, :])
-    reports = []
-    status, _ = GBC.advance!(sim, 0.1; on_step=(s, r, dt) -> push!(reports, r),
+    ops = sim.context.scheme_operators
+    reports, solves = [], []
+    function record(s, r, dt)
+        push!(reports, r)
+        u = classified_velocity_vector(ops, s.state.U, s.state.V)
+        b = classified_prescribed_velocity(ops, s.state.U, s.state.V)
+        G = zeros(size(s.state.phi))
+        GBC.growth_source!(G, s.context.models.growth_source, s.state.phi, s.state.resource)
+        residual = ops.D * u .+ ops.D_prescribed * b .- vec(G)
+        scale = abs.(ops.D) * abs.(u) .+ abs.(ops.D_prescribed) * abs.(b) .+ abs.(vec(G))
+        push!(solves, (absolute=maximum(abs, residual), scaled=maximum(abs.(residual) ./ scale),
+                       reported=r.constraint_linf))
+    end
+    status, _ = GBC.advance!(sim, 0.1; on_step=record,
                              stop=(s, r) -> GBC.channel_obstruction_stop(s, init.transition_width))
     @test status === :completed && sim.controller.t == 0.1 && !isempty(reports)
     @test sim.state.U[1, :] == inlet
+    for solve in solves
+        @test solve.absolute <= 1e-10 && solve.scaled <= 1e-11
+        @test abs(solve.absolute - solve.reported) <= 1e-14
+    end
     area = 4.0
     incoming = init.constraint_linf
     for r in reports

@@ -606,6 +606,26 @@ The compression parameter `α ≥ 1` of `PirozzoliUWCDIPhaseField` is `α_h`:
   - The consumption coefficient must be non-negative up to the matching
     rounding allowance.
 - **No modification.** No field is clipped or normalized.
+- **Constraint residuals.** The stage systems are solved by sparse direct
+  factorization, without scaling or iterative refinement, so the velocities
+  satisfy `D u + D_P b = G` only up to the residual of the solve. The report
+  gives its absolute value `max_K |D u + D_P b − G|` for the incoming,
+  provisional and new velocities. It grows with the grid. In the empty
+  obstruction channel on `128 × 32` cells (120 steps to `t = 0.25`) the
+  largest residual of either stage is `1.9·10⁻⁹` with the pressure drive and
+  `6.0·10⁻¹⁰` with the velocity drive, about `2·10⁻¹¹` and `6·10⁻¹²`
+  relative to the cellwise scale `Σ_f |D_Kf| |u_f| ≈ 96` of the terms it
+  cancels. On `64 × 16` cells it is at most `3.9·10⁻¹¹`. The value depends
+  on the sequence of steps: the same run advanced without intermediate
+  output times gives `1.4·10⁻⁹` and `9.2·10⁻¹⁰`.
+- **Conservation in floating point.** The balances of the indicator, its
+  complement and the resource hold to rounding (defects of order `10⁻¹⁵`
+  relative to the integrals). The mixture balance is the divergence theorem
+  applied to the computed velocity, so its defect is `⟨1, r⟩_W` for the
+  residual `r` of the solve: at most `|Ω| max |r|`, and in the runs above
+  `5.9·10⁻¹³` and `2.1·10⁻¹³`. A test bounds the residual of the solves
+  directly, in absolute and relative terms. It does not rely on the mixture
+  defect, whose tolerance depends on the residual.
 
 ### Numerical verification
 
