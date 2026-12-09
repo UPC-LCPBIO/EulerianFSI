@@ -67,8 +67,10 @@ struct NoStructureExtension <: AbstractStructureExtension end
 
 Reset `sigma` to the stress-free identity tensor wherever `phi < cutoff`.
 This legacy hard-reset policy is retained for controlled ablations and backward
-compatibility. Definitive benchmark drivers use `GeometricStructureExtension`
-instead. It is not part of the constitutive evolution equation.
+compatibility. The legacy drivers of the four-stage scheme use
+`GeometricStructureExtension` instead; `StructurePreservingPredictorCorrector`
+accepts only `NoStructureExtension`. It is not part of the constitutive
+evolution equation.
 """
 struct IdentityOutsideStructure{T<:Real} <: AbstractStructureExtension
     cutoff::T

@@ -791,10 +791,10 @@ Limitations:
 - **Channel obstruction.** Only smoke runs (`Ny = 16` to `t = 0.5`,
   `Ny = 32` to `t = 0.25`, with each drive) have been made. The model is a
   diffuse one-domain model, not a contact model: a run stops when the gap
-  between the colonies
-  falls below `max(8h, 2 w₀, 2 w)` (`w` the measured transition width), and
-  complete obstruction is outside its scope. On `Ny = 8` the colonies (height
-  0.15) are not resolved by this rule at `t = 0`.
+  between the colonies falls below `max(8h, 2 w₀, 2 w)` (`w` the measured
+  transition width), and complete obstruction is outside its scope. On
+  `Ny = 8` the colonies (height 0.15) are not resolved by this rule at
+  `t = 0`.
 - **Open cavity.** No physical calibration is made. The runs are short
   (`t ≤ 2`), and longer runs and finer grids are not reported.
 - **Lid-driven cavity: elastic runs over longer times.** Runs of the elastic
