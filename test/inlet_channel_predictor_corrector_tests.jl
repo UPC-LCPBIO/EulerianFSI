@@ -492,6 +492,151 @@ end
     end
 end
 
+@testset "Velocity inlets: flow reversal through an inlet" begin
+    # A channel [0, 4] x [0, 1] on 16 x 4 cells whose inlet velocity
+    # v_in(y, t) = 4 y (1 - y) (1 - t/0.045) reverses at t = 0.045. Before,
+    # the inlet faces carry inflow with the inflow data (phi_in = 0.9,
+    # c_in = 2, a sheared tensor); after, outflow with interior donors, while
+    # the outlet x = 4 takes backflow with its own data (phi_in = 0,
+    # c_in = 0.5). In the step (0.04, 0.05) the predictor evaluation sees
+    # inflow and the provisional evaluation outflow on every inlet face. The
+    # provisional state of every step is rebuilt from the public tendencies
+    # (the predictor of the scheme: Euler for phi and Psi, backward Euler for
+    # m = W c, the saddle system with D u = G - D_P b(t^{n+1})), and each
+    # stage of the ledger is recomputed face by face with the donors of the
+    # velocity of that stage: the UWCDI phase fluxes, the advective resource
+    # transfers, the diffusive transfers of the Dirichlet data on the inlet
+    # side and on the bottom wall, and the mixture outflow. The complete
+    # Courant numbers of u^n and u~ include the inlet and outlet faces.
+    Nx, Ny = 16, 4
+    h = 1 / Ny
+    grid, metrics = _po_metrics(4.0, 1.0, Nx, Ny)
+    tau = 0.045
+    phi_in, c_in, c_out, c_left, c_bottom = 0.9, 2.0, 0.5, 1.5, 0.8
+    boundary = _ich_channel(velocity=(y, t) -> 4 * y * (1 - y) * (1 - t / tau),
+                            acceleration=(y, t) -> -4 * y * (1 - y) / tau, phi_inflow=phi_in,
+                            sigma_inflow=_po_sigma(0.05, 0.03), resource_inflow=c_in, outlet_resource=c_out,
+                            resource_left=Dirichlet(c_left), resource_bottom=Dirichlet(c_bottom))
+    models = _po_models(h; growth=SaturatingResourceGrowth(0.5, 1.0))
+    context = _po_context(metrics, models, boundary)
+    ops = context.scheme_operators
+    work = allocate_imex_workspace(metrics)
+    phi0 = [x < 1.0 ? 0.3 : x < 1.5 ? 0.6 * (1.5 - x) : 0.0 for x in grid.x_p, y in grid.y_p]
+    c0 = [1.0 + 0.1 * y for x in grid.x_p, y in grid.y_p]
+    p0 = [0.05 * y for x in grid.x_p, y in grid.y_p]
+    q0 = fill(-0.02, Nx, Ny)
+    sxx, syy, sxy = similar(p0), similar(p0), similar(p0)
+    sigma_from_psi!(sxx, syy, sxy, p0, q0)
+    state = FSIState([4 * y * (1 - y) for x in grid.x_u, y in grid.y_p], zeros(Nx, Ny + 1), phi0, c0, sxx, syy, sxy)
+    make_velocity_compatible!(state, context, work; t=0.0)
+
+    alpha = 1 / h
+    diffusivity(phi) = 1 ./ ((1 .- phi) ./ 0.05 .+ phi ./ 0.025)
+    phase_bc = BoundaryConditionSetup(AdvectiveOutflow(fill(phi_in, Ny)), AdvectiveOutflow(zeros(Ny)),
+                                      Neumann(0.0), Neumann(0.0))
+    courant(U, V, dt) = dt * maximum((abs(U[i, j]) + abs(U[i + 1, j])) / h + (abs(V[i, j]) + abs(V[i, j + 1])) / h
+                                     for i in 1:Nx, j in 1:Ny)
+    # Outward boundary fluxes with the donors of the velocity (U, V) itself.
+    # With `inflow_donors`, the inlet faces take the inflow data whatever
+    # the sign of their velocity (the donors of the other stage at the
+    # reversal), to show that the comparison distinguishes the donors.
+    function phase_outflow(U, phi; inflow_donors=false)
+        nx, _ = EulerianFSI.PhaseFieldMethods._normal_components_on_faces(phi, metrics, phase_bc, 0.01)
+        flux(u, donor, n) = donor * (u + abs(u) / alpha * n * (1 - donor))
+        total = 0.0
+        for j in 1:Ny
+            total -= h * flux(U[1, j], (inflow_donors || U[1, j] >= 0) ? phi_in : phi[1, j], nx[1, j])
+            total += h * flux(U[Nx + 1, j], U[Nx + 1, j] >= 0 ? phi[Nx, j] : 0.0, nx[Nx + 1, j])
+        end
+        return total
+    end
+    function advective_transfer(U, y; inflow_donors=false)
+        total = 0.0
+        for j in 1:Ny
+            Q = -h * U[1, j]
+            total += inflow_donors ? Q * c_in : max(Q, 0.0) * y[1, j] + min(Q, 0.0) * c_in
+            Q = h * U[Nx + 1, j]
+            total += max(Q, 0.0) * y[Nx, j] + min(Q, 0.0) * c_out
+        end
+        return total
+    end
+    inlet_transfer(phi, y) = sum(h * diffusivity(phi)[1, j] / (h / 2) * (y[1, j] - c_left) for j in 1:Ny)
+    wall_transfer(phi, y) = sum(h * diffusivity(phi)[i, 1] / (h / 2) * (y[i, 1] - c_bottom) for i in 1:Nx)
+    mixture_outflow(U) = sum(h * (U[Nx + 1, j] - U[1, j]) for j in 1:Ny)
+    close(a, b) = abs(a - b) <= 1e-14 * max(1.0, abs(b))
+
+    t, dt = 0.0, 0.01
+    reversal_seen, inlet_outflow, outlet_backflow = false, 0, 0
+    max_defect = 0.0
+    for n in 1:10
+        U_n, V_n, phi_n, c_n = copy(state.U), copy(state.V), copy(state.phi), copy(state.resource)
+        # The logarithm of the step: the cache of the workspace, or, before
+        # the first step, the logarithm reconstructed from the stored tensor.
+        psi_p, psi_q, reconstructed = _ICH._pc_current_psi(work.predictor_corrector, state)
+        psi_p, psi_q = copy(psi_p), copy(psi_q)
+        report = integrate_step!(state, t, dt, context, work)
+        @test report.psi_reconstructed == reconstructed == (n == 1)
+        ledger = report.ledger
+        # Rebuild the provisional state.
+        F0 = predictor_corrector_tendencies(phi_n, psi_p, psi_q, c_n, U_n, V_n, t, context)
+        phi_t = phi_n .+ dt .* F0.R
+        psi_p_t, psi_q_t = psi_p .+ dt .* F0.Jp, psi_q .+ dt .* F0.Jq
+        W = ops.cell_volume
+        c_t = reshape(((sparse(1.0I, Nx * Ny, Nx * Ny) - dt * F0.A) \ (W .* vec(c_n) .+ dt .* F0.s)) ./ W, Nx, Ny)
+        G_t = zeros(Nx, Ny)
+        EulerianFSI.GrowthModels.growth_source!(G_t, models.growth_source, phi_t, c_t)
+        L_t = predictor_corrector_tendencies(phi_t, psi_p_t, psi_q_t, c_t, U_n, V_n, t + dt, context).L
+        b_1 = classified_prescribed_velocity(ops, state.U, state.V)        # walls 0, inlet b(t^{n+1})
+        u_t = solve_classified_saddle(ops, L_t, dt, dt, F0.u .+ dt .* F0.E, vec(G_t) .- ops.D_prescribed * b_1).u
+        U_t, V_t = zeros(Nx + 1, Ny), zeros(Nx, Ny + 1)
+        classified_velocity_arrays!(U_t, V_t, ops, u_t, b_1)
+        @test report.minimum_provisional_phi == minimum(phi_t) && report.maximum_provisional_phi == maximum(phi_t)
+        @test isapprox(report.minimum_provisional_resource, minimum(c_t); rtol=1e-12)
+
+        # Complete Courant numbers, bounds and positivity at both stages.
+        @test report.transport_cfl == courant(U_n, V_n, dt)
+        @test isapprox(report.provisional_transport_cfl, courant(U_t, V_t, dt); rtol=1e-12)
+        @test report.provisional_transport_cfl <= 1
+        @test all(0 .<= phi_t .<= 1) && all(0 .<= state.phi .<= 1)
+        @test all(c_t .>= 0) && all(state.resource .>= 0)
+
+        # The stage-local ledger, face by face.
+        @test close(ledger.phase_outflow[1], phase_outflow(U_n, phi_n))
+        @test close(ledger.phase_outflow[2], phase_outflow(U_t, phi_t))
+        @test close(ledger.resource_advective_outflow[1], advective_transfer(U_n, c_n))
+        @test close(ledger.resource_advective_outflow[2], advective_transfer(U_t, state.resource))
+        @test close(ledger.resource_diffusive_outlet[1], inlet_transfer(phi_n, c_n))
+        @test close(ledger.resource_diffusive_outlet[2], inlet_transfer(phi_t, state.resource))
+        @test close(ledger.resource_diffusive_wall[1], wall_transfer(phi_n, c_n))
+        @test close(ledger.resource_diffusive_wall[2], wall_transfer(phi_t, state.resource))
+        for (j, U) in enumerate((U_n, U_t, state.U))
+            @test close(ledger.mixture_outflow[j], mixture_outflow(U))
+            @test abs(ledger.mixture_outflow[j] - ledger.growth_production[j]) <= 1e-13
+        end
+        # The balances.
+        for defect in (report.phase_balance_defect, report.complement_balance_defect, report.resource_balance_defect)
+            @test abs(defect) <= 1e-14
+            max_defect = max(max_defect, abs(defect))
+        end
+        @test report.theta == 0.5 && report.non_spd_cells == 0
+
+        if all(>(0), U_n[1, :]) && all(<(0), U_t[1, :])
+            # The reversal step: inflow donors at the predictor evaluation,
+            # interior donors at the provisional one.
+            reversal_seen = true
+            @test t == 0.04
+            @test abs(ledger.phase_outflow[2] - phase_outflow(U_t, phi_t; inflow_donors=true)) > 1e-4
+            @test abs(ledger.resource_advective_outflow[2] -
+                      advective_transfer(U_t, state.resource; inflow_donors=true)) > 1e-4
+        end
+        inlet_outflow += count(<(0), state.U[1, :])
+        outlet_backflow += count(<(0), state.U[Nx + 1, :])
+        t += dt
+    end
+    @test reversal_seen && inlet_outflow >= 4Ny && outlet_backflow > 0
+    @info "Flow reversal through an inlet: largest balance defect $max_defect"
+end
+
 @testset "Velocity inlets: the pressure is unique and follows the datum of the outlet" begin
     Ny = 8
     Nx = 4Ny
