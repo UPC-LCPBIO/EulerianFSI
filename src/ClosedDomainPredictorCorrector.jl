@@ -282,7 +282,7 @@ function _validate_predictor_corrector_configuration(boundary::ClosedDomainBound
 end
 
 """A closed domain has no openings."""
-_classified_openings(::ClosedDomainBoundaryData) = (bottom = nothing, top = nothing)
+_classified_openings(::ClosedDomainBoundaryData) = (bottom = nothing, top = nothing, left = nothing, right = nothing)
 _classified_opening_samples(::ClosedDomainBoundaryData, ops, metrics::MeshMetrics, t::Float64) = nothing
 
 # ==============================================================================

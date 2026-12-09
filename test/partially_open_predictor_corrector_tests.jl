@@ -786,7 +786,6 @@ end
 # finitely many branch transitions.
 function _po_order_study(N; T=0.02, counts=(8, 16, 32), fixture=:smooth, substeps=512)
     fixture in (:smooth, :switching) || throw(ArgumentError("fixture must be :smooth or :switching"))
-    m = N * N
     h = 1 / N
     grid, metrics = _po_metrics(1.0, 1.0, N, N)
     boundary = PartiallyOpenBoundaryData(
@@ -800,12 +799,6 @@ function _po_order_study(N; T=0.02, counts=(8, 16, 32), fixture=:smooth, substep
                        viscosity=ConstantViscosity(0.04), diffusivity=ConstantDiffusivity(0.06),
                        elastic_stress=LinearInternalTensorStress(1.0),
                        phase_field_method=PirozzoliUWCDIPhaseField(1 / h; delta_normal=0.01))
-    context = _po_context(metrics, models, boundary)
-    ops = context.scheme_operators
-    W = ops.cell_volume
-    B = Matrix(ops.H) / Matrix(ops.D * ops.H)
-    P = I - B * Matrix(ops.D)
-    lift_defect = max(maximum(abs, Matrix(ops.D) * B - I), maximum(abs, P * Matrix(ops.H)))
     s = 3 / N
     if fixture === :smooth
         phi0 = [0.32 + 0.03s * (i - 1) + 0.04s * (j - 1) for i in 1:N, j in 1:N]
@@ -818,32 +811,54 @@ function _po_order_study(N; T=0.02, counts=(8, 16, 32), fixture=:smooth, substep
         q0 = [-0.06 + 0.007 * (j - 1) + 0.006 * (i - 1) for i in 1:N, j in 1:N]
         c0 = [0.5 + 0.11 * (i - 1) + 0.045 * (j - 1) for i in 1:N, j in 1:N]
     end
-    sxx, syy, sxy = zeros(N, N), zeros(N, N), zeros(N, N)
-    sigma_from_psi!(sxx, syy, sxy, p0, q0)
-    template = FSIState(zeros(N + 1, N), zeros(N, N + 1), phi0, c0, sxx, syy, sxy)
-    p0, q0, _ = _PO._pc_current_psi(allocate_imex_workspace(metrics).predictor_corrector, template)
-    growth(phi, c) = _PO._pc_growth(phi, c, context)
     Ug = [0.1 * sin(pi * x) * cos(pi * y) for x in grid.x_u, y in grid.y_p]
     Vg = [-0.1 * cos(pi * x) * sin(pi * y) - 0.2 * (1 - y) for x in grid.x_p, y in grid.y_v]
+    return _po_order_core((grid=grid, metrics=metrics, boundary=boundary, models=models, phi0=phi0, p0=p0, q0=q0,
+                           c0=c0, Ug=Ug, Vg=Vg, nu=0.04); T=T, counts=counts, substeps=substeps)
+end
+
+# The order study of a setup: errors of the scheme at T for each step count
+# against the RK4 solution of the reduced system with `substeps` substeps
+# (and its change against half as many), with the sign of every face velocity
+# and the Koren limiter branch of every limited face recorded along each
+# trajectory. `setup.nu` is the constant viscosity of the models. The error
+# components are U, V, phi, c, the two components of the log tensor, the
+# reconstructed tensor exp(Psi) (the stored sigma), the elastic stress
+# phi c_e (exp(Psi) - I) and the cell stress of the momentum equation; the
+# state error is the largest of them.
+function _po_order_core(setup; T, counts, substeps)
+    (; grid, metrics, boundary, models, phi0, p0, q0, c0, Ug, Vg) = setup
+    Nx, Ny = metrics.Nx, metrics.Ny
+    m = Nx * Ny
+    context = _po_context(metrics, models, boundary)
+    ops = context.scheme_operators
+    W = ops.cell_volume
+    B = Matrix(ops.H) / Matrix(ops.D * ops.H)
+    P = I - B * Matrix(ops.D)
+    lift_defect = max(maximum(abs, Matrix(ops.D) * B - I), maximum(abs, P * Matrix(ops.H)))
+    sxx, syy, sxy = zeros(Nx, Ny), zeros(Nx, Ny), zeros(Nx, Ny)
+    sigma_from_psi!(sxx, syy, sxy, p0, q0)
+    template = FSIState(zeros(Nx + 1, Ny), zeros(Nx, Ny + 1), phi0, c0, sxx, syy, sxy)
+    p0, q0, _ = _PO._pc_current_psi(allocate_imex_workspace(metrics).predictor_corrector, template)
+    growth(phi, c) = _PO._pc_growth(phi, c, context)
     v0 = P * classified_velocity_vector(ops, Ug, Vg)
     u0 = v0 .+ B * vec(growth(phi0, c0))
-    arrays(u) = classified_velocity_arrays!(zeros(N + 1, N), zeros(N, N + 1), ops, u)
-    open_faces = findall(==(:pressure), ops.geometry.bottom)
+    arrays(u) = classified_velocity_arrays!(zeros(Nx + 1, Ny), zeros(Nx, Ny + 1), ops, u)
 
     function reduced(z, t)
-        phi = reshape(z[1:m], N, N)
-        p = reshape(z[m+1:2m], N, N)
-        q = reshape(z[2m+1:3m], N, N)
+        phi = reshape(z[1:m], Nx, Ny)
+        p = reshape(z[m+1:2m], Nx, Ny)
+        q = reshape(z[2m+1:3m], Nx, Ny)
         mass = z[3m+1:4m]
-        c = reshape(mass ./ W, N, N)
+        c = reshape(mass ./ W, Nx, Ny)
         U, V = arrays(z[4m+1:end] .+ B * vec(growth(phi, c)))
         F = _PO._pc_freeze(phi, p, q, c, U, V, t, context)
         return vcat(vec(F.R), vec(F.Jp), vec(F.Jq), F.A * mass .+ F.s, P * (F.E .+ F.Lu))
     end
-    function rk4(substeps)
+    function rk4(n)
         local z = vcat(vec(phi0), vec(p0), vec(q0), W .* vec(c0), v0)
-        k = T / substeps
-        for l in 0:substeps-1
+        k = T / n
+        for l in 0:n-1
             t = l * k
             k1 = reduced(z, t)
             k2 = reduced(z .+ (k / 2) .* k1, t + k / 2)
@@ -855,18 +870,25 @@ function _po_order_study(N; T=0.02, counts=(8, 16, 32), fixture=:smooth, substep
     end
     z = rk4(substeps)
     reference_change = maximum(abs, (rk4(substeps ÷ 2) .- z) .* vcat(ones(3m), 1 ./ W, ones(length(v0))))
-    phi_r = reshape(z[1:m], N, N)
-    p_r = reshape(z[m+1:2m], N, N)
-    q_r = reshape(z[2m+1:3m], N, N)
-    c_r = reshape(z[3m+1:4m] ./ W, N, N)
+    phi_r = reshape(z[1:m], Nx, Ny)
+    p_r = reshape(z[m+1:2m], Nx, Ny)
+    q_r = reshape(z[2m+1:3m], Nx, Ny)
+    c_r = reshape(z[3m+1:4m] ./ W, Nx, Ny)
     G_r = growth(phi_r, c_r)
     U_r, V_r = arrays(z[4m+1:end] .+ B * vec(G_r))
-    nu_r = fill(0.04, N, N)
+    nu_r = fill(setup.nu, Nx, Ny)
     T_r = _PO._pc_cell_stress(phi_r, p_r, q_r, G_r, nu_r, models.elastic_stress)
+    sigma_r = (zeros(Nx, Ny), zeros(Nx, Ny), zeros(Nx, Ny))
+    sigma_from_psi!(sigma_r..., p_r, q_r)
+    elastic(phi, p, q) = _PO._pc_cell_stress(phi, p, q, zeros(Nx, Ny), zeros(Nx, Ny), models.elastic_stress)
+    elastic_r = elastic(phi_r, p_r, q_r)
     pressure_r = _PO._pc_diagnostic_pressure(phi_r, p_r, q_r, c_r, U_r, V_r, T, context)
 
+    U0, V0 = arrays(u0)
+    signs = sign.(vcat(vec(U0), vec(V0)))
+    branches = (_po_koren_branches(p0, U0, V0), _po_koren_branches(q0, U0, V0))
     state_errors, pressure_errors, thetas, constraints = Float64[], Float64[], Float64[], Float64[]
-    components = NTuple{7,Float64}[]
+    components = NTuple{9,Float64}[]
     smooth = Bool[]
     transitions = (signs = 0, branches = 0)
     for n in counts
@@ -874,36 +896,36 @@ function _po_order_study(N; T=0.02, counts=(8, 16, 32), fixture=:smooth, substep
         U, V = arrays(u0)
         state = FSIState(U, V, copy(phi0), copy(c0), copy(sxx), copy(syy), copy(sxy))
         pc = work.predictor_corrector
-        signs = sign.(vcat(vec(U), vec(V)))
-        branches = (_po_koren_branches(p0, U, V), _po_koren_branches(q0, U, V))
         for l in 0:n-1
             report = integrate_step!(state, l * T / n, T / n, context, work)
             push!(thetas, report.theta)
             push!(constraints, report.constraint_linf)
-            push!(smooth, all(<(0), state.V[open_faces, 1]) && sign.(vcat(vec(state.U), vec(state.V))) == signs &&
-                          _po_koren_branches(pc.psi_p, state.U, state.V) == branches[1] &&
-                          _po_koren_branches(pc.psi_q, state.U, state.V) == branches[2])
+            now_signs = sign.(vcat(vec(state.U), vec(state.V)))
+            now_branches = (_po_koren_branches(pc.psi_p, state.U, state.V), _po_koren_branches(pc.psi_q, state.U, state.V))
+            push!(smooth, now_signs == signs && now_branches == branches)
             if n == maximum(counts)
                 # Face-steps on another sign or limiter branch than initially.
-                transitions = (signs = transitions.signs + count(sign.(vcat(vec(state.U), vec(state.V))) .!= signs),
-                               branches = transitions.branches +
-                                          count(_po_koren_branches(pc.psi_p, state.U, state.V) .!= branches[1]) +
-                                          count(_po_koren_branches(pc.psi_q, state.U, state.V) .!= branches[2]))
+                transitions = (signs = transitions.signs + count(now_signs .!= signs),
+                               branches = transitions.branches + count(now_branches[1] .!= branches[1]) +
+                                          count(now_branches[2] .!= branches[2]))
             end
         end
         stress = _PO._pc_cell_stress(state.phi, pc.psi_p, pc.psi_q, growth(state.phi, state.resource),
                                      nu_r, models.elastic_stress)
+        difference(x, y) = maximum(maximum(abs, a .- b) for (a, b) in zip(x, y))
         e = (maximum(abs, state.U .- U_r), maximum(abs, state.V .- V_r),
              maximum(abs, state.phi .- phi_r), maximum(abs, state.resource .- c_r),
              maximum(abs, pc.psi_p .- p_r), maximum(abs, pc.psi_q .- q_r),
-             maximum(maximum(abs, a .- b) for (a, b) in zip(stress, T_r)))
+             difference((state.sigma_xx, state.sigma_yy, state.sigma_xy), sigma_r),
+             difference(elastic(state.phi, pc.psi_p, pc.psi_q), elastic_r),
+             difference(stress, T_r))
         push!(components, e)
         push!(state_errors, maximum(e))
         push!(pressure_errors, maximum(abs, diagnostic_pressure(state, T, context, work) .- pressure_r))
     end
     return (state=state_errors, pressure=pressure_errors, components=components, reference_change=reference_change,
             thetas=thetas, constraints=constraints, lift_defect=lift_defect, transitions=transitions,
-            smooth=all(smooth) && all(<(0), V_r[open_faces, 1]))
+            smooth=all(smooth) && sign.(vcat(vec(U_r), vec(V_r))) == signs, context=context)
 end
 
 @testset "Partially open domains: second order in time with growth, a lid and an aperture" begin
@@ -936,7 +958,7 @@ end
     @test !r.smooth && r.transitions.signs > 0 && r.transitions.branches > 0
     @test all(==(0.5), r.thetas)
     @test maximum(r.constraints) <= 1e-13
-    for k in 1:7
+    for k in 1:9
         e = [c[k] for c in r.components]
         @test all(e[1:end-1] .> e[2:end])
     end

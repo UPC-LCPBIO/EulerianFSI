@@ -1,6 +1,7 @@
 # Partially open domains for the structure-preserving predictor-corrector:
 # walls with prescribed tangential velocities and openings (pressure faces) in
-# the bottom and top sides. Included in the TimeIntegrationIMEX module after
+# any side of a cavity, or in the bottom and top sides of a channel periodic in
+# x. Included in the TimeIntegrationIMEX module after
 # ClassifiedDomainPredictorCorrector.jl and ClosedDomainPredictorCorrector.jl.
 
 # ==============================================================================
@@ -11,11 +12,12 @@ raw"""
     BoundaryOpening(intervals; pressure=0.0, phi_inflow=0.0,
                     sigma_inflow=(xx=1.0, yy=1.0, xy=0.0), resource_inflow=0.0)
 
-An opening in the bottom or top side of a [`PartiallyOpenBoundaryData`](@ref)
-domain: the faces of the side inside `intervals` are open (pressure faces).
+An opening in a side of a [`PartiallyOpenBoundaryData`](@ref) domain: the
+faces of the side inside `intervals` are open (pressure faces).
 
-- `intervals`: one interval `(a, b)`, `a < b`, of the coordinate `x` along the
-  side (origin at the lower-left corner of the domain), or a vector of
+- `intervals`: one interval `(a, b)`, `a < b`, of the coordinate along the
+  side (`x` on the bottom and top sides, `y` on the left and right sides,
+  with origin at the lower-left corner of the domain), or a vector of
   disjoint intervals. Every endpoint must be a grid line: an opening is made
   of whole faces, and an endpoint between grid lines is refused, never
   rounded.
@@ -28,9 +30,9 @@ domain: the faces of the side inside `intervals` are open (pressure faces).
   independent of the diffusive resource condition of the side.
 
 Each datum is a number, a vector with one value per face of the opening (in
-increasing `x`), or a callable `(x, t)` evaluated at the face centres and at
-the evaluation time. On the opening the tangential velocity vanishes and the
-normal velocity is free. Static data are validated on construction, vector
+increasing coordinate along the side), or a callable `(s, t)` of that
+coordinate, evaluated at the face centres and at the evaluation time. On the
+opening the tangential velocity vanishes and the normal velocity is free. Static data are validated on construction, vector
 lengths when the context is built, callable data at every evaluation;
 inadmissible data are refused, never modified.
 """
@@ -107,6 +109,7 @@ end
 
 raw"""
     PartiallyOpenBoundaryData(; bottom_opening=nothing, top_opening=nothing,
+                              left_opening=nothing, right_opening=nothing,
                               bottom_velocity=0.0, top_velocity=0.0,
                               left_velocity=0.0, right_velocity=0.0,
                               resource_bottom=Neumann(0.0), resource_top=Neumann(0.0),
@@ -116,12 +119,14 @@ raw"""
 Boundary data of a partially open domain for
 `StructurePreservingPredictorCorrector`: a cavity `[0, Lx] x [0, Ly]` bounded in
 both directions, or a channel periodic in `x` between the sides `y = 0` and
-`y = Ly`, whose boundary consists of walls and of openings in the bottom and
-top sides.
+`y = Ly`, whose boundary consists of walls and of openings. A cavity may have
+openings in any side (a channel driven by the pressure difference between
+openings in the sides `x = 0` and `x = Lx`, for example); a periodic channel
+only in its bottom and top sides.
 
-- `bottom_opening`, `top_opening`: a [`BoundaryOpening`](@ref) or `nothing`.
-  At least one opening is required; a domain without openings is a
-  `ClosedDomainBoundaryData` domain. The faces of an opening are pressure
+- `bottom_opening`, `top_opening`, `left_opening`, `right_opening`: a
+  [`BoundaryOpening`](@ref) or `nothing`. At least one opening is required; a
+  domain without openings is a `ClosedDomainBoundaryData` domain. The faces of an opening are pressure
   faces: the normal velocity is free, the tangential velocity vanishes, and
   the pressure datum and the inflow data of the opening apply.
 - `bottom_velocity`, `top_velocity`, `left_velocity`, `right_velocity`:
@@ -153,11 +158,13 @@ Junctions and corners. A vertex between a wall face and an opening face of
 the same side is an ordinary vertex of that side, with zero tangential
 velocity. An opening may reach a corner of a cavity; the corner vertex then
 carries zero tangential velocity of its side and the velocity of the
-adjacent wall.
+adjacent wall, or zero if the adjacent side is also open there.
 """
-struct PartiallyOpenBoundaryData{OB,OT,B,T,L,R,CB,CT,CL,CR,S} <: ClassifiedDomainBoundaryData
+struct PartiallyOpenBoundaryData{OB,OT,OL,OR,B,T,L,R,CB,CT,CL,CR,S} <: ClassifiedDomainBoundaryData
     bottom_opening::OB
     top_opening::OT
+    left_opening::OL
+    right_opening::OR
     bottom_velocity::B
     top_velocity::T
     left_velocity::L
@@ -171,6 +178,8 @@ struct PartiallyOpenBoundaryData{OB,OT,B,T,L,R,CB,CT,CL,CR,S} <: ClassifiedDomai
     function PartiallyOpenBoundaryData(;
         bottom_opening = nothing,
         top_opening = nothing,
+        left_opening = nothing,
+        right_opening = nothing,
         bottom_velocity = 0.0,
         top_velocity = 0.0,
         left_velocity = 0.0,
@@ -181,12 +190,14 @@ struct PartiallyOpenBoundaryData{OB,OT,B,T,L,R,CB,CT,CL,CR,S} <: ClassifiedDomai
         resource_right = Neumann(0.0),
         resource_source = 0.0,
     )
-        for (name, opening) in (("bottom_opening", bottom_opening), ("top_opening", top_opening))
+        openings = (("bottom_opening", bottom_opening), ("top_opening", top_opening),
+                    ("left_opening", left_opening), ("right_opening", right_opening))
+        for (name, opening) in openings
             (opening === nothing || opening isa BoundaryOpening) || throw(ArgumentError(
                 "$name must be a BoundaryOpening or nothing."
             ))
         end
-        (bottom_opening === nothing && top_opening === nothing) && throw(ArgumentError(
+        all(o -> o[2] === nothing, openings) && throw(ArgumentError(
             "PartiallyOpenBoundaryData needs at least one opening; a domain bounded by walls only is a " *
             "ClosedDomainBoundaryData domain."
         ))
@@ -212,16 +223,19 @@ struct PartiallyOpenBoundaryData{OB,OT,B,T,L,R,CB,CT,CL,CR,S} <: ClassifiedDomai
             end
         end
         _validate_resource_source_form(resource_source)
-        return new{typeof(bottom_opening),typeof(top_opening),typeof(bottom_velocity),typeof(top_velocity),
-                   typeof(left_velocity),typeof(right_velocity),typeof(resource_bottom),typeof(resource_top),
-                   typeof(resource_left),typeof(resource_right),typeof(resource_source)}(
-            bottom_opening, top_opening, bottom_velocity, top_velocity, left_velocity, right_velocity,
-            resource_bottom, resource_top, resource_left, resource_right, resource_source,
+        return new{typeof(bottom_opening),typeof(top_opening),typeof(left_opening),typeof(right_opening),
+                   typeof(bottom_velocity),typeof(top_velocity),typeof(left_velocity),typeof(right_velocity),
+                   typeof(resource_bottom),typeof(resource_top),typeof(resource_left),typeof(resource_right),
+                   typeof(resource_source)}(
+            bottom_opening, top_opening, left_opening, right_opening, bottom_velocity, top_velocity,
+            left_velocity, right_velocity, resource_bottom, resource_top, resource_left, resource_right,
+            resource_source,
         )
     end
 end
 
-_classified_openings(b::PartiallyOpenBoundaryData) = (bottom = b.bottom_opening, top = b.top_opening)
+_classified_openings(b::PartiallyOpenBoundaryData) =
+    (bottom = b.bottom_opening, top = b.top_opening, left = b.left_opening, right = b.right_opening)
 
 """
 Faces of a side (indices along the side, increasing) inside the intervals of
@@ -267,7 +281,8 @@ function partially_open_boundary_conditions(boundary::PartiallyOpenBoundaryData,
     tangential = Dirichlet(nothing)
     zero_flux = Neumann(0.0)
     open = AdvectiveOutflow(nothing)
-    opened = (bottom = boundary.bottom_opening !== nothing, top = boundary.top_opening !== nothing)
+    opened = (bottom = boundary.bottom_opening !== nothing, top = boundary.top_opening !== nothing,
+              left = boundary.left_opening !== nothing, right = boundary.right_opening !== nothing)
     normal(side) = getfield(opened, side) ? open : wall_normal
     scalar(side) = getfield(opened, side) ? open : zero_flux
     correction(side) = getfield(opened, side) ? Dirichlet(nothing) : zero_flux
@@ -281,12 +296,11 @@ function partially_open_boundary_conditions(boundary::PartiallyOpenBoundaryData,
         c = BoundaryConditionSetup(px, px, resource(:bottom, boundary.resource_bottom),
                                    resource(:top, boundary.resource_top))
     else
-        U = BoundaryConditionSetup(wall_normal, wall_normal, tangential, tangential)
+        U = BoundaryConditionSetup(normal(:left), normal(:right), tangential, tangential)
         V = BoundaryConditionSetup(tangential, tangential, normal(:bottom), normal(:top))
-        corr = BoundaryConditionSetup(zero_flux, zero_flux, correction(:bottom), correction(:top))
-        phi = BoundaryConditionSetup(zero_flux, zero_flux, scalar(:bottom), scalar(:top))
-        c = BoundaryConditionSetup(boundary.resource_left isa Dirichlet ? Dirichlet(nothing) : zero_flux,
-                                   boundary.resource_right isa Dirichlet ? Dirichlet(nothing) : zero_flux,
+        corr = BoundaryConditionSetup(correction(:left), correction(:right), correction(:bottom), correction(:top))
+        phi = BoundaryConditionSetup(scalar(:left), scalar(:right), scalar(:bottom), scalar(:top))
+        c = BoundaryConditionSetup(resource(:left, boundary.resource_left), resource(:right, boundary.resource_right),
                                    resource(:bottom, boundary.resource_bottom), resource(:top, boundary.resource_top))
     end
     return FSIBoundaryConditions(U, V, corr, phi, c, (xx = phi, yy = phi, xy = phi))
@@ -302,9 +316,9 @@ _predictor_corrector_boundary_conditions(boundary::PartiallyOpenBoundaryData, me
 function _validate_partially_open_geometry(metrics::MeshMetrics)
     refuse(reason) = throw(ArgumentError(
         "$_PC_NAME with PartiallyOpenBoundaryData: $reason The verified partially open configurations are a " *
-        "cavity [0, Lx] x [0, Ly] and a channel periodic in x, bounded by walls with openings in the sides " *
-        "y = 0 and y = Ly, on a uniform grid of square cells (Lx/Nx = Ly/Ny) with Nx, Ny >= 3; other " *
-        "configurations, including openings in the sides x = 0 and x = Lx, are not verified."
+        "cavity [0, Lx] x [0, Ly] bounded by walls with openings in any side, and a channel periodic in x " *
+        "with openings in the sides y = 0 and y = Ly, on a uniform grid of square cells (Lx/Nx = Ly/Ny) " *
+        "with Nx, Ny >= 3; other configurations are not verified."
     ))
     metrics.periodic_y && refuse("the grid must be bounded in y.")
     Nx, Ny = metrics.Nx, metrics.Ny
@@ -339,7 +353,8 @@ velocity of a side with an opening vanishes at the vertices of the opening.
 function _validate_partially_open_data(boundary::PartiallyOpenBoundaryData, metrics::MeshMetrics)
     Nx, Ny = metrics.Nx, metrics.Ny
     periodic = metrics.periodic_x
-    x_lines = _grid_lines(metrics.dx_c)
+    lines = (bottom = _grid_lines(metrics.dx_c), top = _grid_lines(metrics.dx_c),
+             left = _grid_lines(metrics.dy_c), right = _grid_lines(metrics.dy_c))
     vertices = (bottom = periodic ? Nx : Nx + 1, top = periodic ? Nx : Nx + 1, left = Ny + 1, right = Ny + 1)
     faces = (bottom = Nx, top = Nx, left = Ny, right = Ny)
     velocities = _classified_wall_velocities(boundary)
@@ -369,7 +384,10 @@ function _validate_partially_open_data(boundary::PartiallyOpenBoundaryData, metr
     end
     for (side, opening) in pairs(_classified_openings(boundary))
         opening === nothing && continue
-        open_faces = _opening_faces(opening, x_lines, "$side")
+        (periodic && side in (:left, :right)) && throw(ArgumentError(
+            "$_PC_NAME: the $side side of a channel periodic in x is periodic and cannot have an opening."
+        ))
+        open_faces = _opening_faces(opening, getfield(lines, side), "$side")
         n_open = length(open_faces)
         for (name, data) in (
             ("pressure", opening.pressure), ("phi_inflow", opening.phi_inflow),
@@ -383,7 +401,8 @@ function _validate_partially_open_data(boundary::PartiallyOpenBoundaryData, metr
         datum = getfield(velocities, side)
         if _is_static(datum)
             values = _static_values(datum)
-            for k in _opening_vertices(open_faces, Nx, periodic)
+            n_side = side in (:bottom, :top) ? Nx : Ny
+            for k in _opening_vertices(open_faces, n_side, periodic && side in (:bottom, :top))
                 iszero(_pick(values, k)) || throw(ArgumentError(
                     "$_PC_NAME: the tangential velocity of the $side side must vanish at its vertex $k, " *
                     "which bounds a face of the opening; received $(_pick(values, k))."
@@ -459,12 +478,15 @@ pressure data in the order of the pressure faces of the classified operators.
 """
 function _classified_opening_samples(boundary::PartiallyOpenBoundaryData, ops::ClassifiedMACOperators,
                                      metrics::MeshMetrics, t::Float64)
-    Nx = metrics.Nx
+    Nx, Ny = metrics.Nx, metrics.Ny
     x_centres = _cell_centres(_grid_lines(metrics.dx_c))
+    y_centres = _cell_centres(_grid_lines(metrics.dy_c))
     function side_samples(side::Symbol, opening)
         opening === nothing && return nothing
         faces = findall(==(:pressure), getproperty(ops.geometry, side))
-        x = x_centres[faces]
+        along = side in (:bottom, :top)
+        x = (along ? x_centres : y_centres)[faces]
+        n_side = along ? Nx : Ny
         name = "$(side)_opening"
         pressure = _evaluate_opening_datum(opening.pressure, x, t, "$name.pressure")
         phi = _check_phi_inflow(_evaluate_opening_datum(opening.phi_inflow, x, t, "$name.phi_inflow"))
@@ -478,7 +500,7 @@ function _classified_opening_samples(boundary::PartiallyOpenBoundaryData, ops::C
         end
         resource = _check_nonnegative(_evaluate_opening_datum(opening.resource_inflow, x, t, "$name.resource_inflow"),
                                       "$name.resource_inflow")
-        on_side(values) = (full = zeros(Float64, Nx); full[faces] .= values; full)
+        on_side(values) = (full = zeros(Float64, n_side); full[faces] .= values; full)
         return (
             faces = faces,
             pressure = pressure,
@@ -493,19 +515,28 @@ function _classified_opening_samples(boundary::PartiallyOpenBoundaryData, ops::C
             resource_side = on_side(resource),
         )
     end
-    bottom = side_samples(:bottom, boundary.bottom_opening)
-    top = side_samples(:top, boundary.top_opening)
+    sides = (
+        bottom = side_samples(:bottom, boundary.bottom_opening),
+        top = side_samples(:top, boundary.top_opening),
+        left = side_samples(:left, boundary.left_opening),
+        right = side_samples(:right, boundary.right_opening),
+    )
     pressure = Float64[]
     for k in eachindex(ops.pressure_faces)
         side = ops.pressure_side[k]
-        samples = side === :bottom ? bottom : side === :top ? top : nothing
-        samples === nothing && throw(ArgumentError("$_PC_NAME: pressure faces on the $side side are not supported."))
-        push!(pressure, samples.pressure_side[mod1(ops.pressure_cell[k], Nx)])
+        samples = getfield(sides, side)
+        samples === nothing && throw(ArgumentError("$_PC_NAME: the $side side has no opening data."))
+        K = ops.pressure_cell[k]
+        i = mod1(K, Nx)
+        push!(pressure, samples.pressure_side[side in (:bottom, :top) ? i : (K - i) ÷ Nx + 1])
     end
     inflow = Pair{Symbol,Vector{Float64}}[]
-    bottom === nothing || push!(inflow, :bottom => bottom.resource_side)
-    top === nothing || push!(inflow, :top => top.resource_side)
-    return (bottom = bottom, top = top, pressure = pressure, resource_inflow = NamedTuple(inflow))
+    for side in (:bottom, :top, :left, :right)
+        samples = getfield(sides, side)
+        samples === nothing || push!(inflow, side => samples.resource_side)
+    end
+    return (bottom = sides.bottom, top = sides.top, left = sides.left, right = sides.right, pressure = pressure,
+            resource_inflow = NamedTuple(inflow))
 end
 
 # ==============================================================================

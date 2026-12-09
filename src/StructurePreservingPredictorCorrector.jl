@@ -517,10 +517,10 @@ The steps and the properties are those above, with three changes:
   assumptions, and no order is claimed for it.
 
 Partially open domains. With `boundary::PartiallyOpenBoundaryData` the domain
-is a cavity or an x-periodic channel as above whose bottom and top sides may
-contain openings (`BoundaryOpening`): runs of whole faces on which the
-tangential velocity vanishes, the normal velocity is free and a pressure
-datum and inflow data are prescribed. The boundary conditions must be
+is a cavity as above whose sides may contain openings, or an x-periodic
+channel whose bottom and top sides may (`BoundaryOpening`): runs of whole
+faces on which the tangential velocity vanishes, the normal velocity is free
+and a pressure datum and inflow data are prescribed. The boundary conditions must be
 `partially_open_boundary_conditions(boundary, metrics)`. The unknowns are the
 interior normal velocities and those of the opening faces. `E` carries the
 affine viscous load of the wall velocities and, on each opening face, the

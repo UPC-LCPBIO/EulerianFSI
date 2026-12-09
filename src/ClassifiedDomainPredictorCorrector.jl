@@ -1,22 +1,23 @@
 # Domains assembled from classified boundary faces for the structure-preserving
 # predictor-corrector: walls with prescribed tangential velocities and, in a
-# partially open domain, openings made of pressure faces. Included in the
-# TimeIntegrationIMEX module after StructurePreservingPredictorCorrector.jl and
-# before the files of the concrete configurations
-# (ClosedDomainPredictorCorrector.jl, PartiallyOpenPredictorCorrector.jl).
+# partially open domain, openings made of pressure faces in any bounded side.
+# Included in the TimeIntegrationIMEX module after
+# StructurePreservingPredictorCorrector.jl and before the files of the concrete
+# configurations (ClosedDomainPredictorCorrector.jl,
+# PartiallyOpenPredictorCorrector.jl).
 
 """
 Supertype of the boundary data of `StructurePreservingPredictorCorrector` on
 domains assembled from classified boundary faces
 (`ClassifiedBoundaryOperators`): [`ClosedDomainBoundaryData`](@ref), bounded by
-walls only, and [`PartiallyOpenBoundaryData`](@ref), whose bottom and top
-sides may contain openings. Both share one code path: the closed domain is the
+walls only, and [`PartiallyOpenBoundaryData`](@ref), whose bounded sides may
+contain openings. Both share one code path: the closed domain is the
 case without openings.
 """
 abstract type ClassifiedDomainBoundaryData <: PredictorCorrectorBoundaryData end
 
 # Interface of the concrete configurations:
-#   _classified_openings(boundary)              -> (bottom = opening or nothing, top = opening or nothing)
+#   _classified_openings(boundary)              -> (bottom, top, left, right), each an opening or nothing
 #   _classified_opening_samples(boundary, ops, metrics, t) -> samples of the openings, or nothing
 # Both configurations store their wall data in the fields bottom_velocity,
 # top_velocity, left_velocity, right_velocity, resource_bottom, resource_top,
@@ -31,22 +32,23 @@ _classified_resource_sides(b::ClassifiedDomainBoundaryData) = (
 
 """
 Face classes of the bounded sides, in the form accepted by
-`ClassifiedMACGeometry`: walls everywhere, except the faces of the openings of
-the bottom and top sides, which are pressure faces.
+`ClassifiedMACGeometry`: walls everywhere, except the faces of the openings,
+which are pressure faces.
 """
 function _classified_face_classes(boundary::ClassifiedDomainBoundaryData, metrics::MeshMetrics)
     openings = _classified_openings(boundary)
     x_lines = _grid_lines(metrics.dx_c)
-    side_classes(side) = begin
+    y_lines = _grid_lines(metrics.dy_c)
+    side_classes(side, lines) = begin
         opening = getfield(openings, side)
         opening === nothing && return :wall
-        classes = fill(:wall, metrics.Nx)
-        classes[_opening_faces(opening, x_lines, "$side")] .= :pressure
+        classes = fill(:wall, length(lines) - 1)
+        classes[_opening_faces(opening, lines, "$side")] .= :pressure
         classes
     end
-    bottom, top = side_classes(:bottom), side_classes(:top)
+    bottom, top = side_classes(:bottom, x_lines), side_classes(:top, x_lines)
     metrics.periodic_x && return (bottom = bottom, top = top)
-    return (left = :wall, right = :wall, bottom = bottom, top = top)
+    return (left = side_classes(:left, y_lines), right = side_classes(:right, y_lines), bottom = bottom, top = top)
 end
 
 function _build_predictor_corrector_operators(boundary::ClassifiedDomainBoundaryData, metrics::MeshMetrics)
@@ -155,7 +157,7 @@ function _classified_velocity_conditions(samples, metrics::MeshMetrics)
         U = BoundaryConditionSetup(px, px, Dirichlet(samples.bottom_velocity), Dirichlet(samples.top_velocity))
         V = BoundaryConditionSetup(px, px, normal(:bottom), normal(:top))
     else
-        U = BoundaryConditionSetup(Dirichlet(0.0), Dirichlet(0.0), Dirichlet(samples.bottom_velocity),
+        U = BoundaryConditionSetup(normal(:left), normal(:right), Dirichlet(samples.bottom_velocity),
                                    Dirichlet(samples.top_velocity))
         V = BoundaryConditionSetup(Dirichlet(samples.left_velocity), Dirichlet(samples.right_velocity),
                                    normal(:bottom), normal(:top))
@@ -178,19 +180,15 @@ function _classified_scalar_conditions(samples, metrics::MeshMetrics)
              BoundaryConditionSetup(zero_flux, zero_flux, zero_flux, zero_flux)
         return bc, bc, bc
     end
-    side(value, wrap) = value === nothing ? zero_flux : wrap(value)
     o = samples.openings
-    lateral = metrics.periodic_x ? Periodic() : zero_flux
-    phi = BoundaryConditionSetup(lateral, lateral,
-                                 side(o.bottom === nothing ? nothing : o.bottom.phi_side, AdvectiveOutflow),
-                                 side(o.top === nothing ? nothing : o.top.phi_side, AdvectiveOutflow))
-    p = BoundaryConditionSetup(lateral, lateral,
-                               side(o.bottom === nothing ? nothing : o.bottom.psi_p_side, Dirichlet),
-                               side(o.top === nothing ? nothing : o.top.psi_p_side, Dirichlet))
-    q = BoundaryConditionSetup(lateral, lateral,
-                               side(o.bottom === nothing ? nothing : o.bottom.psi_q_side, Dirichlet),
-                               side(o.top === nothing ? nothing : o.top.psi_q_side, Dirichlet))
-    return phi, p, q
+    function side(name::Symbol, field::Symbol, wrap)
+        (metrics.periodic_x && name in (:left, :right)) && return Periodic()
+        opening = getfield(o, name)
+        return opening === nothing ? zero_flux : wrap(getfield(opening, field))
+    end
+    setup(field, wrap) = BoundaryConditionSetup(side(:left, field, wrap), side(:right, field, wrap),
+                                                side(:bottom, field, wrap), side(:top, field, wrap))
+    return setup(:phi_side, AdvectiveOutflow), setup(:psi_p_side, Dirichlet), setup(:psi_q_side, Dirichlet)
 end
 
 """Largest magnitude of the resource boundary data sampled at one freeze."""
@@ -200,7 +198,7 @@ function _pc_resource_data_scale(::ClassifiedDomainBoundaryData, samples)
         values === nothing || (scale = max(scale, maximum(abs, values)))
     end
     if samples.openings !== nothing
-        for side in (:bottom, :top)
+        for side in (:bottom, :top, :left, :right)
             opening = getfield(samples.openings, side)
             opening === nothing || (scale = max(scale, maximum(abs, opening.resource)))
         end
@@ -216,10 +214,10 @@ end
 Explicit acceleration of a classified domain, `E = -C_h(u) + G_face u + D_h(T)
 + f(t) + l + E_Gamma`, on the free faces. Interior faces use the convection and
 the stress divergence of the repository, the body force and the affine viscous
-load `l` of the wall velocities. A pressure face of the bottom or top side uses
-the half-cell row of `ClassifiedBoundaryOperators.classified_open_face_acceleration`
-(normal momentum flux and `G u`), the stress divergence and the body force at
-the face, and the traction load `E_Gamma` of the opening data
+load `l` of the wall velocities. A pressure face uses the half-cell row of
+`ClassifiedBoundaryOperators.classified_open_face_acceleration` (normal
+momentum flux and `G u`), the stress divergence and the body force at the face,
+and the traction load `E_Gamma` of the opening data
 (`classified_traction_load`); a closed domain has no such row.
 """
 function _pc_classified_explicit_acceleration(phi, psi_p, psi_q, G, nu, U, V, t::Float64, bc_U, bc_V,
@@ -240,6 +238,7 @@ function _pc_classified_explicit_acceleration(phi, psi_p, psi_q, G, nu, U, V, t:
     Ev = zeros(Float64, Nx, Ny + 1)
     @inbounds for j in 1:Ny, i in 1:Nx
         ops.xfree[i, j] > 0 || continue
+        (!metrics.periodic_x && i == 1) && continue        # a pressure face of the left side, below
         im = metrics.periodic_x ? mod1(i - 1, Nx) : i - 1
         Gx = metrics.wL_c2fx[i] * G[im, j] + metrics.wR_c2fx[i] * G[i, j]
         Eu[i, j] = -Cu[i, j] + Gx * U[i, j] + Su[i, j] + fu[i, j]
@@ -253,12 +252,17 @@ function _pc_classified_explicit_acceleration(phi, psi_p, psi_q, G, nu, U, V, t:
         rows = classified_open_face_acceleration(ops, U, V, G)
         traction = classified_traction_load(ops, nu, G, openings.pressure)
         @inbounds for k in eachindex(ops.pressure_faces)
-            i = mod1(ops.pressure_cell[k], Nx)
+            K = ops.pressure_cell[k]
+            i = mod1(K, Nx)
+            j = (K - i) ÷ Nx + 1
             side = ops.pressure_side[k]
-            j = side === :bottom ? 1 : side === :top ? Ny + 1 : throw(ArgumentError(
-                "$_PC_NAME: pressure faces on the $side side are not supported."
-            ))
-            Ev[i, j] = rows[k] + Sv[i, j] + fv[i, j] + traction[k]
+            if side === :bottom || side === :top
+                jf = side === :bottom ? 1 : Ny + 1
+                Ev[i, jf] = rows[k] + Sv[i, jf] + fv[i, jf] + traction[k]
+            else
+                f = side === :left ? 1 : Nx + 1
+                Eu[f, j] = rows[k] + Su[f, j] + fu[f, j] + traction[k]
+            end
         end
     end
     return classified_velocity_vector(ops, Eu, Ev) .+ viscous_load

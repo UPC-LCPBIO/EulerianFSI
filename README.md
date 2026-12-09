@@ -249,7 +249,8 @@ resource. It applies to an x-periodic channel `[0, Lx] × [0, Ly]` with:
 
 It also applies, without growth, to domains closed by moving walls (see
 [Closed domains](#closed-domains)), and, with growth, to domains bounded by
-walls with openings in the bottom and top sides (see
+walls with openings, among them a channel driven by the pressure difference
+between an inlet and an outlet (see
 [Partially open domains](#partially-open-domains)).
 
 The scheme owns its boundary data, and every keyword has an admissible
@@ -397,11 +398,12 @@ context = build_imex_context(metrics, models; numerics=numerics)   # models with
 
 ### Partially open domains
 
-`PartiallyOpenBoundaryData` selects a cavity, or an x-periodic channel,
-bounded by walls with prescribed tangential velocities, whose bottom and top
-sides contain openings. On the faces of an opening the tangential velocity
-vanishes, the normal velocity is free and a pressure datum is prescribed. The
-grid conditions of the gate apply unchanged, and growth is admitted.
+`PartiallyOpenBoundaryData` selects a cavity bounded by walls with
+prescribed tangential velocities and openings in any of its sides, or an
+x-periodic channel with openings in its bottom and top sides. On the faces of
+an opening the tangential velocity vanishes, the normal velocity is free and a
+pressure datum is prescribed. The grid conditions of the gate apply
+unchanged, and growth is admitted.
 
 ```julia
 aperture = BoundaryOpening((0.375, 0.625);   # whole faces of the side y = 0
@@ -416,15 +418,29 @@ numerics = IMEXNumerics(scheme=StructurePreservingPredictorCorrector(boundary=bo
 context = build_imex_context(metrics, models; numerics=numerics)   # growth allowed
 ```
 
+A channel `[0, 4] × [0, 1]` driven by a pressure difference has an inlet and
+an outlet over the whole height of the sides `x = 0` and `x = 4`:
+
+```julia
+boundary = PartiallyOpenBoundaryData(
+    left_opening=BoundaryOpening((0.0, 1.0); pressure=2.4, resource_inflow=1.0),   # inlet
+    right_opening=BoundaryOpening((0.0, 1.0); pressure=0.0, resource_inflow=1.0),  # outlet (backflow data)
+    resource_left=Dirichlet(1.0),
+)
+```
+
 - **Openings.** An opening is one interval, or several disjoint intervals, of
-  the coordinate along the side. Every endpoint must be a grid line, so that
+  the coordinate along the side (`x` on the bottom and top sides, `y` on the
+  sides `x = 0` and `x = Lx`). Every endpoint must be a grid line, so that
   the opening consists of whole faces. An endpoint between grid lines is
-  refused, never rounded. Openings can be placed only in the bottom and top
-  sides.
+  refused, never rounded. A periodic side has no opening.
 - **Opening data.** The pressure datum and the inflow data (indicator, SPD
   unimodular tensor, resource) are each a number, one value per face of the
-  opening, or a function `(x, t)`. The inflow data enter only where the flow
-  enters, through the donors of the transport and of the resource operator.
+  opening, or a function `(s, t)` of the coordinate along the side. The
+  inflow data enter only where the flow enters, through the first-order
+  upwind donors of the transport and of the resource operator; an outflow
+  face uses the interior value. An inlet and an outlet may both carry
+  inflow and outflow on different faces at the same time.
 - **Wall data.** As for closed domains. The tangential velocity of a side must
   vanish at every vertex of its openings, the junctions with the walls
   included. Data that do not are refused: static data when the context is
@@ -435,10 +451,18 @@ context = build_imex_context(metrics, models; numerics=numerics)   # growth allo
   the stress divergence and body force at the face, and the traction load
   `s_f (2 EX(ν G) − p_f)/d_f`.
 - **Growth.** With at least one opening, `D` has full row rank and `D H` is
-  invertible. Every growth field is then admissible, and by the discrete
-  divergence theorem the net outflow through the openings equals `⟨1, G⟩_W`
-  at every stage. Inflow through part of an opening is admitted. The walls
-  of a side with an opening keep zero normal velocity and carry no flux.
+  invertible. Every growth field is then algebraically admissible, and by the
+  discrete divergence theorem the net outflow through the openings equals
+  `⟨1, G⟩_W` at every stage. Inflow through part of an opening is admitted.
+  The walls of a side with an opening keep zero normal velocity and carry no
+  flux.
+- **Poiseuille flow.** In an empty channel with a pressure drop `Δp` over
+  `Lx` and viscosity `ν`, the discrete steady state is
+  `U_j = A (y_j (1 − y_j) + h²/4)`, `V = 0`, with `A = Δp/(2 ν Lx)` and the
+  linear pressure. It differs from the continuous profile by `A h²/4`
+  everywhere, the shift that makes the wall rows `ν (U₂ − 3U₁)/h²` exact;
+  the half-cell rows of the inlet and outlet faces reduce to the same
+  difference, so the profile is steady on the whole channel.
 - **Pressure.** No gauge is needed. Shifting the pressure datum by a constant
   shifts the diagnostic pressure by that constant and leaves the velocity
   unchanged.
@@ -550,7 +574,26 @@ The tests check the following in Float64:
   - temporal ratios of 3.990, 3.995, 3.998 and 3.999 for the state, and of
     3.989, 3.995, 3.997 and 3.999 for the diagnostic pressure, on a `4 × 4`
     cavity with growth, a lid and an aperture (8 to 128 steps), along a
-    trajectory with no sign or limiter-branch changes.
+    trajectory with no sign or limiter-branch changes;
+- on channels with openings in the sides `x = 0` and `x = Lx`:
+  - in rational arithmetic: rank, solvability, the divergence theorem and
+    the pressure datum, as above, and the discrete Poiseuille flow as an
+    exact steady solution of `L u + E_Γ = H p`, `D u = 0`;
+  - the rows of the inlet and outlet faces against their literal formulas,
+    and the donors of the indicator, the log tensor and the resource on
+    faces with inflow and outflow;
+  - a domain with openings in its bottom and top sides and its image under
+    `(x, y) → (y, x)`, whose openings lie in the sides `x = 0` and `x = Lx`:
+    the trajectories agree to `2·10⁻¹⁴` over twelve steps with rejections,
+    a step with `θ > 1/2`, growth and moving walls;
+  - the Poiseuille control at `Ny = 8, 16, 32` (`Nx = 4 Ny`, `ν = 0.05`,
+    `Δp = 2.4`): steady to `3·10⁻¹²`, at distance `1.5 h²` from the
+    continuous profile, with flux `1 + 2h²`;
+  - balances, bounds and backflow through part of the outlet, a shift of
+    the pressure data, and atomic rejection;
+  - temporal ratios between 3.98 and 3.995 for the state, the reconstructed
+    tensor, the elastic stress and the diagnostic pressure on an `8 × 4`
+    channel with growth and a moving wall (8 to 32 steps).
 
 ### Not established or not verified
 
@@ -571,8 +614,8 @@ The tests check the following in Float64:
 - **Other configurations.** The configuration gate refuses:
   - anisotropic or non-uniform grids;
   - boundary configurations other than the open channel, closed domains and
-    partially open domains, such as inlets or openings in the sides
-    `x = 0` and `x = Lx`;
+    partially open domains, such as inlets with a prescribed velocity, or
+    openings in a periodic side;
   - growth in a closed domain;
   - three dimensions.
 
@@ -682,9 +725,9 @@ Limitations:
   points, as for every body force of the scheme.
 - **Grid and boundaries.** The verified configurations use square cells.
   They are x-periodic rectangles, closed domains without growth, and
-  partially open domains with openings in the bottom and top sides. Openings
-  in the sides `x = 0` and `x = Lx`, and velocity inlets, are not. Benchmarks
-  that need them (a channel obstructed by growth) are not provided.
+  partially open domains (cavities with openings in any side, x-periodic
+  channels with openings in the bottom and top sides). Inlets with a
+  prescribed velocity are not.
 - **Open cavity.** No physical calibration is made. The runs are short
   (`t ≤ 2`), and longer runs and finer grids are not reported.
 - **Lid-driven cavity: elastic runs over longer times.** Runs of the elastic
