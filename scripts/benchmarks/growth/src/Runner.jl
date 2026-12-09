@@ -255,12 +255,14 @@ end
 """
     build_channel_simulation(parameters; N, boundary, models, phi, resource, U, V,
                              psi_p=zeros, psi_q=zeros, settings, cfl_max=1.0,
-                             max_rejections=settings.max_rejections, t0=0.0)
+                             max_rejections=settings.max_rejections, t0=0.0,
+                             fluid_only=false)
         -> (sim, initialization)
 
 Simulation of `StructurePreservingPredictorCorrector` on the unit x-periodic
 channel with a uniform `N x N` grid, the scheme-owned `boundary` data and the
-closures `models`. The initial tensor is `exp(Psi)`; the initial velocity
+closures `models`; `fluid_only` selects the fluid-only configuration of the
+scheme. The initial tensor is `exp(Psi)`; the initial velocity
 `(U, V)` is a guess that is replaced by its compatible projection
 (`make_velocity_compatible!`). `initialization` reports the constraint
 residual after the projection and the `M`-norm and maximum of the change made
@@ -269,10 +271,12 @@ by the projection.
 function build_channel_simulation(parameters::CaseParameters; N::Integer, boundary, models,
                                   phi, resource, U, V, psi_p=zeros(N, N), psi_q=zeros(N, N),
                                   settings::ControllerSettings, cfl_max::Real=1.0,
-                                  max_rejections::Integer=settings.max_rejections, t0::Real=0.0)
+                                  max_rejections::Integer=settings.max_rejections, t0::Real=0.0,
+                                  fluid_only::Bool=false)
     grid = generate_grid(1.0, 1.0, N, N; stretch_x=:uniform, stretch_y=:uniform)
     metrics = build_mesh_metrics(grid; periodic_x=true, periodic_y=false)
-    scheme = StructurePreservingPredictorCorrector(boundary=boundary, cfl_max=cfl_max, max_rejections=max_rejections)
+    scheme = StructurePreservingPredictorCorrector(boundary=boundary, cfl_max=cfl_max, max_rejections=max_rejections,
+                                                   fluid_only=fluid_only)
     context = build_imex_context(metrics, models; numerics=IMEXNumerics(scheme=scheme))
     work = allocate_imex_workspace(metrics)
     sxx, syy, sxy = zeros(N, N), zeros(N, N), zeros(N, N)

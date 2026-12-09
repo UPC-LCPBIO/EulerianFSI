@@ -143,3 +143,66 @@ end
         end
     end
 end
+
+@testset "Kolmogorov strip: fluid-only precursor" begin
+    # The fluid-only precursor gives the velocity and resource of the complete
+    # precursor (bitwise up to the signs of exact zeros) without the passive
+    # log tensor; its checkpoints restart bitwise, are told apart from those
+    # of the complete precursor, and the continuations after the insertion of
+    # a solid with B = I are the same.
+    p = _kolmogorov_small()
+    q = deepcopy(p)
+    q["precursor_model"] = "fluid_only"
+    @test !haskey(GBK.precursor_parameters(p).values, "precursor_model")   # complete precursor unchanged
+    @test GBK.parameter_hash(GBK.precursor_parameters(q)) != GBK.parameter_hash(GBK.precursor_parameters(p))
+    bad = deepcopy(p)
+    bad["precursor_model"] = "hydrodynamic"
+    @test_throws ArgumentError GBK.precursor_parameters(bad)
+    complete, _ = GBK.build_kolmogorov_precursor(p)
+    fluid, _ = GBK.build_kolmogorov_precursor(q)
+    @test fluid.context.numerics.scheme.fluid_only && !complete.context.numerics.scheme.fluid_only
+    rows_complete, rows_fluid = [], []
+    @test GBK.advance!(complete, 0.3; on_step=(s, r, dt) -> push!(rows_complete, r))[1] === :completed
+    @test GBK.advance!(fluid, 0.3; on_step=(s, r, dt) -> push!(rows_fluid, r))[1] === :completed
+    @test (complete.controller.steps, complete.controller.rejections) == (fluid.controller.steps, fluid.controller.rejections)
+    for name in (:U, :V, :phi, :resource)
+        @test getfield(complete.state, name) == getfield(fluid.state, name)
+    end
+    @test all(complete.ledger[k] == fluid.ledger[k] for k in GBK.LEDGER_KEYS)
+    @test maximum(r.maximum_log_tensor_norm for r in rows_complete) > 1e-3
+    @test all(r.maximum_log_tensor_norm == 0 for r in rows_fluid)
+    @test all(==(1.0), fluid.state.sigma_xx) && all(==(0.0), fluid.state.sigma_xy)
+    mktempdir() do dir
+        index_complete = GBK.save_checkpoint(joinpath(dir, "complete"), complete; label="precursor")
+        index_fluid = GBK.save_checkpoint(joinpath(dir, "fluid"), fluid; label="precursor")
+        # Restart of the fluid-only precursor.
+        restarted, _ = GBK.build_kolmogorov_precursor(q)
+        GBK.load_checkpoint!(restarted, index_fluid)
+        @test GBK.advance!(fluid, 0.5)[1] === :completed
+        @test GBK.advance!(restarted, 0.5)[1] === :completed
+        @test all(isequal(getfield(fluid.state, f), getfield(restarted.state, f)) for f in fieldnames(FSIState))
+        @test isequal(predictor_corrector_cache(fluid.work), predictor_corrector_cache(restarted.work))
+        @test all(fluid.ledger[k] === restarted.ledger[k] for k in GBK.LEDGER_KEYS)
+        # A checkpoint is accepted only by the continuation of its own precursor.
+        pc, qc = deepcopy(p), deepcopy(q)
+        pc["control"] = qc["control"] = "growing"
+        @test_throws ArgumentError GBK.build_kolmogorov_continuation(pc, index_fluid)
+        @test_throws ArgumentError GBK.build_kolmogorov_continuation(qc, index_complete)
+        # The continuations use the complete scheme; after the insertion with
+        # B = I they agree.
+        for control in ("elastic", "growing")
+            pc["control"] = qc["control"] = control
+            a = GBK.build_kolmogorov_continuation(pc, index_complete)
+            b = GBK.build_kolmogorov_continuation(qc, index_fluid)
+            @test !a.context.numerics.scheme.fluid_only && !b.context.numerics.scheme.fluid_only
+            GBK.insert_solid!(a, pc)
+            GBK.insert_solid!(b, qc)
+            @test GBK.advance!(a, 0.45)[1] === :completed && GBK.advance!(b, 0.45)[1] === :completed
+            @test maximum(a.state.phi) > 0.5
+            for f in fieldnames(FSIState)
+                @test getfield(a.state, f) == getfield(b.state, f)
+            end
+            @test all(a.ledger[k] == b.ledger[k] for k in GBK.LEDGER_KEYS)
+        end
+    end
+end

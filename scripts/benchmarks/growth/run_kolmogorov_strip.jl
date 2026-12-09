@@ -1,7 +1,7 @@
 # Growing body in Kolmogorov-type flow on the open x-periodic strip.
 #
 #   julia --project=scripts/benchmarks/growth scripts/benchmarks/growth/run_kolmogorov_strip.jl \
-#         [--mode=smoke|precursor|continue|laminar] [--name=value ...]
+#         [--mode=smoke|precursor|continue|laminar] [--precursor_model=coupled|fluid_only] [--name=value ...]
 #
 # from the repository root.
 #
@@ -11,6 +11,12 @@
 # - continue:  one control (--control) from --checkpoint=path;
 # - laminar:   spatial convergence of the laminar flow (no perturbation, no
 #              solid) at laminar_grids to laminar_T.
+#
+# The precursor uses the complete scheme (precursor_model=coupled), or its
+# fluid-only configuration (precursor_model=fluid_only), which gives the same
+# velocity and resource without the passive log tensor of the fluid; the
+# outputs of a fluid-only precursor and of its continuations go to a
+# directory with the suffix _fluid_only.
 #
 # Outputs (manifests, time series, checkpoints and field snapshots) go under
 # output_directory. The smoke defaults are far below the resolutions and
@@ -52,8 +58,8 @@ end
 
 function run_precursor(p, directory)
     sim, init = build_kolmogorov_precursor(p)
-    @printf("Precursor: N = %d, Re = %g, n = %d; initial constraint %.2e, projection change %.2e\n",
-            p["N"], p["Re"], p["n"], init.constraint_linf, init.projection_change_max)
+    @printf("Precursor (%s): N = %d, Re = %g, n = %d; initial constraint %.2e, projection change %.2e\n",
+            p["precursor_model"], p["N"], p["Re"], p["n"], init.constraint_linf, init.projection_change_max)
     table = CSVTable(joinpath(directory, "precursor_series.csv"), KOLMOGOROV_SERIES_COLUMNS)
     write_row!(table, kolmogorov_series_row(sim, p, nothing))
     elapsed = @elapsed status, message = run_segment!(sim, p, p["precursor_T"], table; stop=precursor_monitor)
@@ -134,7 +140,8 @@ function main(args)
     p = kolmogorov_parameters()
     p["mode"] = option_from(args, "mode", "smoke")
     apply_overrides!(p, filter(a -> !startswith(a, "--checkpoint="), args))
-    directory = joinpath(repository_root(), p["output_directory"], @sprintf("Re%g_N%d", p["Re"], p["N"]))
+    suffix = p["precursor_model"] == "fluid_only" ? "_fluid_only" : ""
+    directory = joinpath(repository_root(), p["output_directory"], @sprintf("Re%g_N%d%s", p["Re"], p["N"], suffix))
     mkpath(directory)
     mode = p["mode"]
     if mode == "laminar"

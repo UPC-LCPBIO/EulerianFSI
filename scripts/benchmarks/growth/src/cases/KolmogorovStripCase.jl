@@ -6,12 +6,19 @@ export kolmogorov_parameters, precursor_parameters, build_kolmogorov_precursor, 
 
 raw"""
 Parameters of the strip. The precursor (`phi = 0`) uses `Re`, `n`, `N`,
-`Pe`, the nutrient data and the time controller; the continuation adds the
-solid and the control:
+`Pe`, the nutrient data, the time controller and `precursor_model`; the
+continuation adds the solid and the control:
 
 - `control = none`: continuation of the precursor without a solid;
 - `control = elastic`: an elastic disk with `Da_g = 0` (it still consumes);
 - `control = growing`: a growing disk with `Da_g`.
+
+The precursor is computed by the complete scheme (`precursor_model =
+coupled`), which also transports the passive logarithm of the fluid, or by its
+fluid-only configuration (`precursor_model = fluid_only`), which gives the
+same velocity and resource without computing that logarithm (see
+`StructurePreservingPredictorCorrector`). Every continuation uses the complete
+scheme.
 
 The forcing is `KolmogorovBodyForce(A, 2 pi n)` with `A = (2 pi n)^2/Re`,
 for which the laminar solution is `u = (sin(2 pi n y), 0)` with constant
@@ -28,6 +35,7 @@ function kolmogorov_parameters()
         "perturbation" => 0.01,
         "precursor_T" => 2.0, "continuation_T" => 0.5,
         "control" => "growing",
+        "precursor_model" => "coupled",
         "delta_normal" => 0.01,
         "cfl_max" => 1.0, "cfl_target" => 0.5, "dt_max" => 0.02,
         "elastic_wave_factor" => 0.5,
@@ -40,9 +48,21 @@ end
 const _PRECURSOR_KEYS = ("Re", "n", "N", "Pe", "Lambda_D", "perturbation", "delta_normal", "cfl_max",
                          "cfl_target", "dt_max")
 
-"""The subset of `p` that defines the precursor; its hash identifies precursor checkpoints."""
+"""
+The subset of `p` that defines the precursor; its hash identifies precursor
+checkpoints. `precursor_model` is included only for the fluid-only precursor,
+so that the parameters and hashes of the complete precursor are unchanged.
+"""
 function precursor_parameters(p::CaseParameters)
-    return CaseParameters("kolmogorov_strip_precursor", 1, [k => p[k] for k in _PRECURSOR_KEYS])
+    entries = Pair{String,Any}[k => p[k] for k in _PRECURSOR_KEYS]
+    _precursor_fluid_only(p) && push!(entries, "precursor_model" => p["precursor_model"])
+    return CaseParameters("kolmogorov_strip_precursor", 1, entries)
+end
+
+function _precursor_fluid_only(p::CaseParameters)
+    model = haskey(p.values, "precursor_model") ? p["precursor_model"] : "coupled"
+    model in ("coupled", "fluid_only") || throw(ArgumentError("precursor_model must be coupled or fluid_only."))
+    return model == "fluid_only"
 end
 
 _amplitude(p) = (2pi * p["n"])^2 / p["Re"]
@@ -85,9 +105,11 @@ The pure-fluid precursor (`phi = 0`, `B = I`), with
 `c = 1 + 0.2 cos(2 pi x) sin(pi y)^2` (cell means) and the laminar flow plus
 the solenoidal perturbation `(d_y psi, -d_x psi)`,
 `psi = perturbation/(2 pi) sin(2 pi x) sin(pi y)^2` (exact face fluxes of
-`psi`, hence `D u = 0`, periodic and zero on the wall and `Gamma`). The
-production path is used unchanged: with `phi = 0` the growth, consumption
-and elastic stress vanish, while `Psi` is still transported passively.
+`psi`, hence `D u = 0`, periodic and zero on the wall and `Gamma`). With
+`phi = 0` the growth, consumption and elastic stress vanish. The complete
+scheme (`precursor_model = coupled`) still transports `Psi` passively; the
+fluid-only configuration (`precursor_model = fluid_only`) keeps `Psi = 0` and
+gives the same velocity and resource.
 """
 function build_kolmogorov_precursor(p::CaseParameters; perturbation::Real=p["perturbation"])
     N = p["N"]
@@ -98,7 +120,8 @@ function build_kolmogorov_precursor(p::CaseParameters; perturbation::Real=p["per
     c = cell_averages((x, y) -> 1 + 0.2 * cos(2pi * x) * sin(pi * y)^2, grid; n=8)
     return build_channel_simulation(precursor_parameters(p); N=N, boundary=_kolmogorov_boundary(),
         models=_kolmogorov_models(p; growth_rate=p["Da_g"]), phi=zeros(N, N), resource=c,
-        U=Ul .+ Up, V=Vl .+ Vp, settings=_controller(p), cfl_max=p["cfl_max"])
+        U=Ul .+ Up, V=Vl .+ Vp, settings=_controller(p), cfl_max=p["cfl_max"],
+        fluid_only=_precursor_fluid_only(p))
 end
 
 """
@@ -106,8 +129,10 @@ end
 
 A simulation of the continuation parameters (control and solid parameters
 included) restored from a precursor checkpoint: the checkpoint must have been
-written by a precursor of the same `precursor_parameters(p)` (hash checked),
-and its state, cache and controller are restored exactly. The ledgers of the
+written by a precursor of the same `precursor_parameters(p)` (hash checked,
+`precursor_model` included), and its state, cache and controller are
+restored exactly. The continuation uses the complete scheme whichever
+precursor wrote the checkpoint. The ledgers of the
 continuation start at the checkpoint time for every control (the precursor
 ledgers remain in the checkpoint). For the `elastic` control the growth rate
 is zero; the consumption is unchanged.

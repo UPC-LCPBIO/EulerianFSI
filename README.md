@@ -748,7 +748,7 @@ and long windows are run only on request.
 |:-------|:-----|:--------|
 | `run_homogeneous_expansion.jl` | Material filling the channel, expanding by nutrient-driven growth, with an exact solution from a scalar ODE system | `smoke`, `space`, `time` (against a semi-discrete reference), `stiff` (`θ > 1/2`), `diffusion` (reduced nutrient control) |
 | `run_twisted_expansion.jl` | Manufactured solution: an expansion composed with a smooth, area-preserving twist, with a uniform (`--phase=uniform`) or graded (`--phase=graded`) indicator; the graded case uses the volume source | `smoke`, `time`, `stiff` |
-| `run_kolmogorov_strip.jl` | Kolmogorov-type forcing on the open strip: a pure-fluid precursor, a checkpoint, then a continuation with no solid, an elastic disk or a growing disk | `smoke`, `precursor`, `continue`, `laminar` |
+| `run_kolmogorov_strip.jl` | Kolmogorov-type forcing on the open strip: a pure-fluid precursor (with the complete scheme, or with its fluid-only configuration: `--precursor_model=fluid_only`), a checkpoint, then a continuation with the complete scheme with no solid, an elastic disk or a growing disk | `smoke`, `precursor`, `continue`, `laminar` |
 | `run_lid_driven_cavity.jl` | An elastic disk in a closed lid-driven cavity, without growth. The impulsive lid is the setting of Sugiyama et al. (2011); a smooth lid is used for temporal verification | `smoke`, `run` (`--configuration=impulsive` or `smooth`, `--solid=false` for the fluid), `temporal` (smooth lid) |
 | `run_open_cavity.jl` | An elastic disk growing in a lid-driven cavity with an aperture `3/8 ≤ x ≤ 5/8` in its bottom side, through which the volume produced by growth leaves. The lid is ramped smoothly to a constant speed. A verification configuration, not a calibrated model | `smoke`, `run` (`--configuration=control`, `growing` or `faster`), `temporal` (with the joins of the transport counted) |
 | `run_channel_obstruction.jl` | Two colonies attached to the walls of a channel `[0, 4] × [0, 1]` grow on a resource carried in by a flow driven by the pressure drop between an inlet and an outlet (`Δp = 2.4`, the drop that drives a mean velocity 1 through the empty channel), or by a prescribed parabolic inflow of mean velocity 1 (`--drive=velocity`), with which the pressure drop is whatever the colonies require. Reports the fluid cross-section, its relative reduction, the gap between the colonies, fluxes at sections and brackets of reduction levels; stops when the gap is no longer resolved. Not a calibrated model, and no closing time is predicted | `smoke`, `run` (`--configuration=empty`, `control` or `growing`), `continue` (from a checkpoint) |
@@ -802,12 +802,18 @@ semi-discrete reference converged far below the errors):
 Limitations:
 
 - **Passive elastic memory.** The log tensor is also transported where
-  `ϕ = 0`. There it has no effect on the flow, it is not relaxed, and its
-  norm can grow.
-  - During a pure-fluid Kolmogorov precursor at `N = 32`, `Re = 500`,
-    `r_max` reached 12.9 by `t = 10`. Beyond `r ≈ 18` the stored components
-    are no longer positive definite, and the precursor stops. A
-    hydrodynamics-only precursor is not provided. Insertion resets `B = I`.
+  `ϕ = 0`. There it has no effect on the flow and it is not relaxed: it
+  records the deformation history of the fluid. Its norm grows without bound
+  under a sustained stretching history (linearly in time in a steady
+  extensional flow), and stays bounded under others, such as a rigid
+  rotation or a deformation that is later reversed.
+  - During a pure-fluid Kolmogorov precursor with the complete scheme at
+    `N = 32`, `Re = 500`, `r_max` reached 12.9 by `t = 10`. Beyond `r ≈ 18`
+    the stored components are no longer positive definite, and the
+    precursor stops. The fluid-only precursor
+    (`--precursor_model=fluid_only`, see
+    [Fluid-only configuration](#fluid-only-configuration)) does not carry
+    this memory. Insertion resets `B = I` in either case.
   - In the open cavity at `N = 32`, `r_max` is 3.5, 3.9 and 4.6 at
     `t = 0.5, 1, 2`, always in fluid cells (`ϕ < 10⁻⁷`), first under the lid
     and then near the right wall. At the same times, `r` stays below 0.8
