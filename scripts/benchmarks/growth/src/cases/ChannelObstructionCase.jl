@@ -1,7 +1,8 @@
 # Two colonies attached to the walls of a channel grow, consuming a resource
 # carried in by the flow, and narrow the channel: a partially open domain of
 # StructurePreservingPredictorCorrector (PartiallyOpenBoundaryData) with an
-# inlet at x = 0 and an outlet at x = Lx, driven by the pressure difference.
+# inlet at x = 0 and an outlet at x = Lx, driven by the pressure difference
+# or by a prescribed inflow.
 
 export channel_obstruction_parameters, channel_obstruction_growth_rate, channel_colony_height,
        channel_colony_signed_distance, channel_obstruction_boundary, build_channel_obstruction,
@@ -15,13 +16,19 @@ enters through the inlet, and growth that narrows the channel. This prepares
 an experiment; it is not a calibrated physical model, and no closing time is
 predicted.
 
-- Drive (`drive`): `pressure`, the pressure datum `inlet_pressure` on the
-  inlet `x = 0` and `outlet_pressure` on the outlet `x = Lx`, with zero
-  tangential velocity and free normal velocity on both. The default drop
-  `2.4 = 12 Lx / Re` is the one for which the empty channel carries the
-  continuous Poiseuille flow `u = 6 y (1 - y)` (mean velocity 1); with the
-  colonies the flux is whatever the drop drives. A prescribed inlet velocity
-  is not available.
+- Drive (`drive`):
+  - `pressure`: the pressure datum `inlet_pressure` on the inlet `x = 0` and
+    `outlet_pressure` on the outlet `x = Lx`, with zero tangential velocity
+    and free normal velocity on both. The default drop `2.4 = 12 Lx / Re` is
+    the one for which the empty channel carries the continuous Poiseuille
+    flow `u = 6 y (1 - y)` (mean velocity 1); with the colonies the flux is
+    whatever the drop drives.
+  - `velocity`: the steady inlet velocity
+    `u = 6 inlet_mean_velocity y (1 - y)`, prescribed by its face means
+    (`BoundaryInlet`, exact for the parabola), with zero tangential velocity,
+    and the pressure datum `outlet_pressure` on the outlet. The inflow is
+    `inlet_mean_velocity` whatever the colonies; the pressure drop is
+    whatever it takes, and `inlet_pressure` is not used.
 - Configurations (`configuration`): `control` without growth (`Da_g = 0`,
   same consumption), `growing` with `Da_g`, and `empty`, the channel without
   colonies and without growth (the Poiseuille control).
@@ -45,8 +52,9 @@ predicted.
   (outlet). The resource has the Dirichlet datum `resource_inlet` on the
   inlet side and zero diffusive flux on the outlet and the walls.
 - Initial state: the colonies, `B = I`, `c = 1`, and the compatible
-  projection (`argmin |u - u_g|_M` subject to `D u = G`) of the face means of
-  the guess `u_g = (6 y (1 - y), 0)`.
+  projection (`argmin |u - u_g|_M` subject to `D u = G`, with
+  `D u + D_P b = G` and the inlet values `b` imposed for the velocity drive)
+  of the face means of the guess `u_g = (6 y (1 - y), 0)`.
 - Pseudo-time and stop rules: runs stop at `T`; when the vertical gap between
   the two `phi = 1/2` contours falls below
   `max(resolution_cells h, 2 w_initial, 2 w_measured)` (the loss of a
@@ -64,7 +72,7 @@ function channel_obstruction_parameters()
         "Lx" => 4.0,
         "Re" => 20.0, "Ca" => 0.1, "Pe" => 100.0, "Lambda_mu" => 1.0, "Lambda_D" => 0.2,
         "Da_g" => 0.1, "K_G" => 0.5, "Da_c" => 1.0, "K_C" => 0.5,
-        "inlet_pressure" => 2.4, "outlet_pressure" => 0.0,
+        "inlet_pressure" => 2.4, "outlet_pressure" => 0.0, "inlet_mean_velocity" => 1.0,
         "phi_inflow" => 0.0, "resource_inflow" => 1.0, "resource_inlet" => 1.0, "resource_backflow" => 1.0,
         "colony_height" => 0.15, "colony_center" => 2.0, "colony_half_length" => 1.0, "width_cells" => 4.0,
         "delta_normal" => 0.01,
@@ -181,11 +189,16 @@ end
 
 """The scheme-owned boundary data of `p`."""
 function channel_obstruction_boundary(p::CaseParameters)
-    p["drive"] == "pressure" || throw(ArgumentError(
-        "drive must be pressure; a prescribed inlet velocity is not available. Received $(p["drive"])."
-    ))
-    inlet = BoundaryOpening((0.0, 1.0); pressure=p["inlet_pressure"], phi_inflow=p["phi_inflow"],
-                            resource_inflow=p["resource_inflow"])
+    drive = p["drive"]
+    drive in ("pressure", "velocity") || throw(ArgumentError("drive must be pressure or velocity; received $drive."))
+    if drive == "pressure"
+        inlet = BoundaryOpening((0.0, 1.0); pressure=p["inlet_pressure"], phi_inflow=p["phi_inflow"],
+                                resource_inflow=p["resource_inflow"])
+    else
+        mean = Float64(p["inlet_mean_velocity"])
+        inlet = BoundaryInlet((0.0, 1.0); velocity=(y, t) -> 6 * mean * y * (1 - y), acceleration=0.0,
+                              phi_inflow=p["phi_inflow"], resource_inflow=p["resource_inflow"])
+    end
     outlet = BoundaryOpening((0.0, 1.0); pressure=p["outlet_pressure"], phi_inflow=p["phi_inflow"],
                              resource_inflow=p["resource_backflow"])
     return PartiallyOpenBoundaryData(left_opening=inlet, right_opening=outlet,

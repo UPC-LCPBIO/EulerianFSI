@@ -1,5 +1,6 @@
-# Two colonies growing in a pressure-driven channel: a partially open domain
-# with an inlet at x = 0 and an outlet at x = 4.
+# Two colonies growing in a channel driven by a pressure difference or by a
+# prescribed inflow: a partially open domain with an inlet at x = 0 and an
+# outlet at x = 4.
 #
 #   julia --project=scripts/benchmarks/growth scripts/benchmarks/growth/run_channel_obstruction.jl \
 #         [--mode=smoke|run|continue] [--checkpoint=path] [--name=value ...]
@@ -15,7 +16,8 @@
 # - continue: the same from --checkpoint=path (written by run, with the same
 #             parameters);
 # - smoke:    the three configurations on 64 x 16 cells to 0.5, and the
-#             empty channel on 128 x 32 cells to 0.25.
+#             empty channel on 128 x 32 cells to 0.25, with the drive of the
+#             parameters (--drive=pressure, the default, or velocity).
 #
 # The default T is the ceiling of the protocol, not a prediction of a closing
 # time; complete obstruction is outside the model (a diffuse one-domain
@@ -65,7 +67,7 @@ function run_configuration(p, directory; checkpoint="")
     sim, init = build_channel_obstruction(p)
     restarted = !isempty(checkpoint)
     restarted && load_checkpoint!(sim, checkpoint)
-    label = @sprintf("%s_Ny%d", p["configuration"], p["Ny"])
+    label = @sprintf("%s_%s_Ny%d", p["drive"], p["configuration"], p["Ny"])
     subdirectory = joinpath(directory, label)
     mkpath(subdirectory)
     Ny = p["Ny"]

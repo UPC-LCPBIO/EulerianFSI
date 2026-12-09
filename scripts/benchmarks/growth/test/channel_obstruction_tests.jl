@@ -3,16 +3,16 @@ using LinearAlgebra
 using EulerianFSI
 using EulerianFSI.ClassifiedBoundaryOperators
 
-# Two colonies growing in a pressure-driven channel: parameters and boundary
-# data, the colony geometry and its signed distance, the initialization
-# (symmetry, empty ends, compatible projection), the diagnostics and stop
-# rules, the brackets of obstruction levels, a short run with its ledgers,
-# and continuation from a checkpoint.
+# Two colonies growing in a channel driven by a pressure difference or by a
+# prescribed inflow: parameters and boundary data, the colony geometry and
+# its signed distance, the initialization (symmetry, empty ends, compatible
+# projection), the diagnostics and stop rules, the brackets of obstruction
+# levels, short runs with their ledgers, and continuation from a checkpoint.
 
 const GBC = GrowthBenchmarks
 
-_channel(; configuration="growing", Ny=8) =
-    (p = GBC.channel_obstruction_parameters(); p["configuration"] = configuration; p["Ny"] = Ny; p)
+_channel(; configuration="growing", Ny=8, drive="pressure") =
+    (p = GBC.channel_obstruction_parameters(); p["configuration"] = configuration; p["Ny"] = Ny; p["drive"] = drive; p)
 
 @testset "Channel obstruction: parameters, drive and boundary data" begin
     p = _channel()
@@ -22,7 +22,7 @@ _channel(; configuration="growing", Ny=8) =
           [0.0, 0.0, 0.1]
     @test_throws ArgumentError GBC.channel_obstruction_growth_rate(_channel(configuration="closing"))
     q = _channel()
-    q["drive"] = "velocity"
+    q["drive"] = "flux"
     @test_throws ArgumentError GBC.channel_obstruction_boundary(q)
     boundary = GBC.channel_obstruction_boundary(p)
     @test boundary.left_opening.intervals == [(0.0, 1.0)] && boundary.right_opening.intervals == [(0.0, 1.0)]
@@ -36,6 +36,19 @@ _channel(; configuration="growing", Ny=8) =
     @test (sim.metrics.Nx, sim.metrics.Ny) == (32, 8)
     @test sort(unique(ops.pressure_side)) == [:left, :right] && length(ops.pressure_faces) == 16
     @test sim.context.models.phase_field_method.alpha == 8
+    # The velocity drive: an inlet with the steady parabolic inflow of mean
+    # inlet_mean_velocity at x = 0, the same outlet at x = Lx.
+    v = _channel(drive="velocity")
+    v["inlet_mean_velocity"] = 0.5
+    boundary = GBC.channel_obstruction_boundary(v)
+    @test boundary.left_opening isa BoundaryInlet && boundary.left_opening.intervals == [(0.0, 1.0)]
+    @test boundary.left_opening.velocity(0.5, 3.0) == 0.75 && boundary.left_opening.acceleration == 0.0
+    @test boundary.left_opening.resource_inflow == 1.0 && boundary.left_opening.phi_inflow == 0.0
+    @test boundary.right_opening.pressure == 0.0 && boundary.resource_left === Dirichlet(1.0)
+    sim, _ = GBC.build_channel_obstruction(v)
+    ops = sim.context.scheme_operators
+    @test all(==(:inlet), ops.geometry.left) && all(==(:pressure), ops.geometry.right)
+    @test length(ops.pressure_faces) == 8
 end
 
 @testset "Channel obstruction: colony profile and signed distance" begin
@@ -66,8 +79,8 @@ end
 end
 
 @testset "Channel obstruction: initialization" begin
-    for configuration in ("empty", "control", "growing")
-        p = _channel(configuration=configuration, Ny=16)
+    for drive in ("pressure", "velocity"), configuration in ("empty", "control", "growing")
+        p = _channel(configuration=configuration, Ny=16, drive=drive)
         sim, init = GBC.build_channel_obstruction(p)
         @test init.constraint_linf <= 1e-11
         # Discrete divergence theorem: Q_out - Q_in = <G>.
@@ -88,6 +101,12 @@ end
             @test abs(init.minimum_area - 0.70) <= 0.01
             @test maximum(sim.state.phi) > 0.95 && minimum(sim.state.phi) == 0
             @test configuration == "control" ? init.growth_integral == 0 : init.growth_integral > 0
+        end
+        # With the velocity drive the inlet carries the face means of
+        # 6 y (1 - y), whose flux is 1 exactly, whatever the growth.
+        if drive == "velocity"
+            @test maximum(abs, sim.state.U[1, :] .- [6 * (y * (1 - y) - (1 / 16)^2 / 12) for y in sim.grid.y_p]) <= 1e-14
+            @test abs(init.inflow - 1) <= 1e-14
         end
     end
 end
@@ -145,6 +164,7 @@ end
     status, _ = GBC.advance!(sim, 0.1; on_step=(s, r, dt) -> push!(reports, r),
                              stop=(s, r) -> GBC.channel_obstruction_stop(s, init.transition_width))
     @test status === :completed && sim.controller.t == 0.1
+    @test !isempty(reports)
     for r in reports
         for j in 1:3
             @test abs(r.ledger.mixture_outflow[j] - r.ledger.growth_production[j]) <= 1e-13
@@ -178,4 +198,39 @@ end
     GBC.advance!(b, 0.1)
     @test all(isequal(getfield(a.state, f), getfield(b.state, f)) for f in fieldnames(FSIState))
     @test a.controller.steps == b.controller.steps && a.ledger == b.ledger
+end
+
+@testset "Channel obstruction: a short run with the velocity drive" begin
+    # The inflow stays the prescribed one while the colonies grow; the
+    # outflow exceeds it by the integrated growth, and the pressure drop is
+    # whatever the colonies require. By the discrete divergence theorem the
+    # mixture outflow of a stage differs from its production by
+    # <1, D u + D_P b - G>_W, at most |Omega| times the constraint residual of
+    # the stage velocity (the incoming, provisional and new velocity); one
+    # step of this run has a provisional residual of 4.7e-11.
+    p = _channel(configuration="growing", Ny=16, drive="velocity")
+    sim, init = GBC.build_channel_obstruction(p)
+    inlet = copy(sim.state.U[1, :])
+    reports = []
+    status, _ = GBC.advance!(sim, 0.1; on_step=(s, r, dt) -> push!(reports, r),
+                             stop=(s, r) -> GBC.channel_obstruction_stop(s, init.transition_width))
+    @test status === :completed && sim.controller.t == 0.1 && !isempty(reports)
+    @test sim.state.U[1, :] == inlet
+    area = 4.0
+    incoming = init.constraint_linf
+    for r in reports
+        residuals = (incoming, r.provisional_constraint_linf, r.constraint_linf)
+        @test all(j -> abs(r.ledger.mixture_outflow[j] - r.ledger.growth_production[j]) <= 1e-14 + area * residuals[j], 1:3)
+        @test max(r.constraint_linf, r.provisional_constraint_linf) <= 1e-10
+        incoming = r.constraint_linf
+        @test abs(r.phase_balance_defect) <= 1e-14 && abs(r.resource_balance_defect) <= 1e-14
+        @test r.minimum_phi >= 0 && r.maximum_phi <= 1 && r.minimum_resource >= 0 && r.non_spd_cells == 0
+    end
+    m = GBC.channel_obstruction_metrics(sim)
+    @test abs(m.inflow - 1) <= 1e-14 && m.outflow > m.inflow && m.inlet_backflow_faces == 0
+    row = GBC.channel_obstruction_series_row(sim, Dict{String,Float64}(), init.minimum_area)
+    @test abs(row["outflow"] - row["inflow"] - row["growth_integral"]) <= 1e-13
+    pressure = diagnostic_pressure(sim.state, sim.controller.t, sim.context, sim.work)
+    @test all(isfinite, pressure)
+    @test sum(pressure[1, :]) > sum(pressure[end, :])                         # a drop towards the outlet
 end
