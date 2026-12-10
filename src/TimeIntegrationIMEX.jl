@@ -561,11 +561,15 @@ mutable struct PredictorCorrectorWorkspace
     resource_last::Matrix{Float64}
     psi_valid::Bool
     psi_reconstructions::Int
+    # Sparse factorizations of the systems of the scheme. Entries are keyed by
+    # their exact matrices and never carry state between steps; see
+    # `SparseFactorizationCache`.
+    factorizations::SparseFactorizationCache
 end
 
 PredictorCorrectorWorkspace(Nx::Int, Ny::Int) = PredictorCorrectorWorkspace(
     zeros(Nx, Ny), zeros(Nx, Ny), zeros(Nx, Ny), zeros(Nx, Ny), zeros(Nx, Ny),
-    zeros(Nx, Ny), zeros(Nx, Ny), false, 0,
+    zeros(Nx, Ny), zeros(Nx, Ny), false, 0, SparseFactorizationCache(),
 )
 
 mutable struct IMEXWorkspace

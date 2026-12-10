@@ -315,7 +315,7 @@ end
 raw"""
     StructurePreservingPredictorCorrector(; boundary=OpenChannelBoundaryData(),
                                           cfl_max=1.0, max_rejections=30,
-                                          fluid_only=false)
+                                          fluid_only=false, factorization_reuse=:full)
 
 Linearly implicit predictor-corrector for an x-periodic channel
 `[0, Lx] x [0, Ly]` with a no-slip wall `Gamma_0` at `y = 0` and an open
@@ -367,6 +367,20 @@ Inflow data `phi_in`, `Psi_in` and `c_in` enter only through donor and face
 values, and the diffusive resource data only through `s`. All linear systems
 are solved with sparse direct factorizations; `LinearSolverOptions` and the
 projection settings of `IMEXNumerics` are not used.
+
+Factorizations. The factorizations are kept in the `SparseFactorizationCache`
+of the workspace, one entry per system (the two saddle-point systems, the
+two resource systems, the diagnostic pressure and the initial projection),
+and an entry is reused only for a matrix that equals its stored copy
+bitwise. `factorization_reuse` selects `:full` (the default: reuse, and
+refactorization of a matrix with an unchanged sparsity pattern with the
+stored symbolic analysis), `:numeric` (reuse of identical matrices only) or
+`:none` (a fresh factorization for every solve). The cache holds no state of
+the method. A reused factorization is that of the same matrix; that the
+refactorization with a stored symbolic analysis gives the factors of a
+fresh one is observed, not guaranteed by UMFPACK, and the tests check that
+the three modes give bitwise-equal trajectories in every supported
+configuration.
 
 Resource source. A prescribed volume source `S_c >= 0`
 (`boundary.resource_source`, zero by default) adds the mass rate `W S_c(t)`
@@ -619,19 +633,34 @@ struct StructurePreservingPredictorCorrector{B<:PredictorCorrectorBoundaryData}
     cfl_max::Float64
     max_rejections::Int
     fluid_only::Bool
+    factorization_reuse::Symbol
 
     function StructurePreservingPredictorCorrector(;
         boundary::PredictorCorrectorBoundaryData = OpenChannelBoundaryData(),
         cfl_max::Real = 1.0,
         max_rejections::Integer = 30,
         fluid_only::Bool = false,
+        factorization_reuse::Symbol = :full,
     )
         (isfinite(cfl_max) && 0 < cfl_max <= 1) || throw(ArgumentError(
             "cfl_max must be finite and lie in (0, 1]."
         ))
         max_rejections >= 0 || throw(ArgumentError("max_rejections must be non-negative."))
-        return new{typeof(boundary)}(boundary, Float64(cfl_max), Int(max_rejections), fluid_only)
+        factorization_reuse in (:none, :numeric, :full) || throw(ArgumentError(
+            "factorization_reuse must be :none, :numeric or :full; got :$factorization_reuse."
+        ))
+        return new{typeof(boundary)}(boundary, Float64(cfl_max), Int(max_rejections), fluid_only,
+                                     factorization_reuse)
     end
+end
+
+# The factorization cache of the workspace in the mode selected by the scheme,
+# or `nothing` (a fresh factorization for every solve) for `:none`.
+function _pc_factorizations(scheme::StructurePreservingPredictorCorrector, pc)
+    scheme.factorization_reuse === :none && return nothing
+    cache = pc.factorizations
+    cache.mode = scheme.factorization_reuse
+    return cache
 end
 
 """
@@ -926,8 +955,8 @@ All frozen quantities of one evaluation at the state
 `StructurePreservingPredictorCorrector`. The boundary data are sampled once,
 at `t`.
 """
-_pc_freeze(phi, psi_p, psi_q, resource, U, V, t::Float64, context::IMEXContext) =
-    _pc_freeze(_pc_boundary(context), phi, psi_p, psi_q, resource, U, V, t, context)
+_pc_freeze(phi, psi_p, psi_q, resource, U, V, t::Float64, context::IMEXContext; viscous = nothing) =
+    _pc_freeze(_pc_boundary(context), phi, psi_p, psi_q, resource, U, V, t, context; viscous = viscous)
 
 function _pc_growth(phi, resource, context::IMEXContext)
     G = zeros(Float64, size(phi))
@@ -960,9 +989,9 @@ function _pc_theta(dt_lambda::Float64)
     return 1.0 - explicit, explicit
 end
 
-function _pc_resource_solve(A, b::Float64, rhs::AbstractVector)
+function _pc_resource_solve(A, b::Float64, rhs::AbstractVector, factorizations = nothing, role::Symbol = :resource)
     n = length(rhs)
-    return lu(sparse(1.0I, n, n) - b * A) \ rhs
+    return cached_sparse_solve(factorizations, role, sparse(1.0I, n, n) - b * A, rhs)
 end
 
 # ==============================================================================
@@ -1094,6 +1123,7 @@ function _integrate_step_predictor_corrector!(
     scheme = context.numerics.scheme
     boundary = _pc_boundary(context)
     pc = work.predictor_corrector
+    factorizations = _pc_factorizations(scheme, pc)
     Nx, Ny = metrics.Nx, metrics.Ny
     volume = ops.cell_volume
 
@@ -1123,7 +1153,7 @@ function _integrate_step_predictor_corrector!(
     psi_p_t = psi_p_n .+ dt .* Fn.Jp
     psi_q_t = psi_q_n .+ dt .* Fn.Jq
     m_n = volume .* vec(c_n)
-    m_t = _pc_resource_solve(Fn.A, dt, m_n .+ dt .* Fn.s)
+    m_t = _pc_resource_solve(Fn.A, dt, m_n .+ dt .* Fn.s, factorizations, :resource_predictor)
     c_t = reshape(m_t ./ volume, Nx, Ny)
     all(isfinite, phi_t) && all(isfinite, c_t) || throw(DomainError(
         dt, "$_PC_NAME produced a non-finite provisional indicator or resource at t = $t; the step is not committed."
@@ -1136,7 +1166,8 @@ function _integrate_step_predictor_corrector!(
     L_t = _pc_viscous_operator(ops, nu_t)
     # Inlet velocities at t^{n+1}, for the constraint of both stages.
     b_1 = _pc_inlet_velocity(boundary, context, t + dt)
-    u_t, gauge_t = _pc_saddle_solve(ops, L_t, dt, dt, Fn.u .+ dt .* Fn.E, _pc_constraint(G_t, ops, b_1))
+    u_t, gauge_t = _pc_saddle_solve(ops, L_t, dt, dt, Fn.u .+ dt .* Fn.E, _pc_constraint(G_t, ops, b_1);
+                                    factorizations = factorizations, role = :predictor)
     U_t = zeros(Float64, Nx + 1, Ny)
     V_t = zeros(Float64, Nx, Ny + 1)
     _pc_velocity_arrays!(U_t, V_t, ops, u_t, b_1)
@@ -1152,7 +1183,9 @@ function _integrate_step_predictor_corrector!(
 
     # Evaluation at (Y~, t^{n+1}) with the provisional velocity.
     t1 = t + dt
-    Ft = _pc_freeze(phi_t, psi_p_t, psi_q_t, c_t, U_t, V_t, t1, context)
+    # The viscosity and viscous operator of phi~ were evaluated for the
+    # predictor; the freeze reuses them instead of evaluating them again.
+    Ft = _pc_freeze(phi_t, psi_p_t, psi_q_t, c_t, U_t, V_t, t1, context; viscous = (nu = nu_t, L = L_t))
 
     # Corrector: material part.
     phi_1 = phi_n .+ (0.5 * dt) .* (Fn.R .+ Ft.R)
@@ -1162,13 +1195,13 @@ function _integrate_step_predictor_corrector!(
     theta, explicit_weight = _pc_theta(dt_lambda)
     m_rhs = m_n .+ (dt * explicit_weight) .* (Fn.A * m_n) .+
             dt .* (explicit_weight .* Fn.s .+ theta .* Ft.s)
-    m_1 = _pc_resource_solve(Ft.A, dt * theta, m_rhs)
+    m_1 = _pc_resource_solve(Ft.A, dt * theta, m_rhs, factorizations, :resource_corrector)
     c_1 = reshape(m_1 ./ volume, Nx, Ny)
 
     # Corrector: mechanical part, with the provisional viscous operator.
     G_1 = _pc_growth(phi_1, c_1, context)
     u_1, gauge_1 = _pc_saddle_solve(ops, Ft.L, 0.5 * dt, dt, Fn.u .+ (0.5 * dt) .* (Fn.E .+ Ft.E .+ Fn.Lu),
-                                    _pc_constraint(G_1, ops, b_1))
+                                    _pc_constraint(G_1, ops, b_1); factorizations = factorizations, role = :corrector)
     U_1 = zeros(Float64, Nx + 1, Ny)
     V_1 = zeros(Float64, Nx, Ny + 1)
     _pc_velocity_arrays!(U_1, V_1, ops, u_1, b_1)
@@ -1296,7 +1329,9 @@ function _make_velocity_compatible_predictor_corrector!(state::FSIState, context
     u_init = _pc_velocity_vector(ops, state.U, state.V)
     n = length(u_init)
     zero_operator = spzeros(Float64, n, n)
-    u0, _ = _pc_saddle_solve(ops, zero_operator, 0.0, 1.0, u_init, _pc_constraint(G, ops, b))
+    u0, _ = _pc_saddle_solve(ops, zero_operator, 0.0, 1.0, u_init, _pc_constraint(G, ops, b);
+                             factorizations = _pc_factorizations(context.numerics.scheme, work.predictor_corrector),
+                             role = :compatible)
     _pc_velocity_arrays!(state.U, state.V, ops, u0, b)
     return (constraint_linf = maximum(abs, divergence(state.U, state.V, metrics) .- G),)
 end
@@ -1309,7 +1344,8 @@ end
 Diagnostic pressure at the state `(phi, Psi, c, u = (U, V))` and time `t`,
 from one evaluation of the frozen quantities.
 """
-function _pc_diagnostic_pressure(phi, psi_p, psi_q, resource, U, V, t::Float64, context::IMEXContext)
+function _pc_diagnostic_pressure(phi, psi_p, psi_q, resource, U, V, t::Float64, context::IMEXContext;
+                                 factorizations = nothing)
     ops = context.scheme_operators
     metrics = context.metrics
     F = _pc_freeze(phi, psi_p, psi_q, resource, U, V, t, context)
@@ -1323,7 +1359,8 @@ function _pc_diagnostic_pressure(phi, psi_p, psi_q, resource, U, V, t::Float64, 
     # Inlets: d/dt of the constraint D u + D_P b(t) = G adds D_P db/dt.
     inlet_rate = _pc_inlet_acceleration(_pc_boundary(context), context, t)
     inlet_rate === nothing || (rhs = rhs .+ ops.D_prescribed * inlet_rate)
-    pressure = _pc_pressure_solve(ops, rhs, acceleration, (vec(G_phi) .* vec(F.R), vec(G_c) .* resource_rate))
+    pressure = _pc_pressure_solve(ops, rhs, acceleration, (vec(G_phi) .* vec(F.R), vec(G_c) .* resource_rate);
+                                  factorizations = factorizations)
     return reshape(pressure, metrics.Nx, metrics.Ny)
 end
 
@@ -1376,7 +1413,8 @@ function diagnostic_pressure(state::FSIState, t::Real, context::IMEXContext, wor
     psi_p, psi_q, _ = _pc_current_psi(work.predictor_corrector, state)
     return _pc_diagnostic_pressure(
         copy(state.phi), copy(psi_p), copy(psi_q), copy(state.resource),
-        copy(state.U), copy(state.V), Float64(t), context,
+        copy(state.U), copy(state.V), Float64(t), context;
+        factorizations = _pc_factorizations(context.numerics.scheme, work.predictor_corrector),
     )
 end
 

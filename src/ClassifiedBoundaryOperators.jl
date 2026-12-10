@@ -96,6 +96,10 @@ export ClassifiedMACGeometry,
        classified_divergence_compatibility,
        solve_classified_saddle,
        solve_classified_pressure,
+       SparseFactorizationCache,
+       factorization_cache_statistics,
+       empty_factorization_cache!,
+       cached_sparse_solve,
        classified_boundary_velocity_flux,
        assemble_classified_resource_operator,
        classified_resource_boundary_transfers
@@ -995,11 +999,188 @@ end
 _compatibility_rtol(::Type{T}, n::Int) where {T<:AbstractFloat} = 64 * n * eps(T)
 _compatibility_rtol(::Type{T}, n::Int) where {T} = zero(T)
 
-_saddle_solve(K::SparseMatrixCSC{Float64,Int}, rhs::AbstractVector{Float64}) = lu(K) \ rhs
-_saddle_solve(K::AbstractMatrix, rhs::AbstractVector) = Matrix(K) \ rhs
+# ==============================================================================
+# REUSE OF SPARSE FACTORIZATIONS
+# ==============================================================================
+
+const _UmfpackLU = SparseArrays.UMFPACK.UmfpackLU{Float64,Int}
+
+# Entries of the UMFPACK Info array (0-based indices of umfpack.h).
+const _UMFPACK_SIZE_OF_UNIT = 3
+const _UMFPACK_SYMBOLIC_SIZE = 14
+const _UMFPACK_NUMERIC_SIZE = 40
+
+raw"""
+    SparseFactorizationCache(; mode = :full)
+
+Sparse LU factorizations of the systems solved by one simulation, one entry
+per role (for example the predictor and corrector saddle systems, the two
+resource systems and the diagnostic pressure). The cache belongs to a single
+workspace.
+
+An entry is a private copy of the matrix and its UMFPACK factorization. A
+solve with a matrix that equals the stored one exactly -- the same
+dimensions, column pointers and row indices and bitwise-equal values -- reuses
+the factorization; any other matrix is factorized and replaces the entry. The
+validity of an entry depends only on the matrix, never on the time step, the
+coefficients or the history of the run, so a rejected step, a retry with
+another step, a restored checkpoint or a change of a coefficient cannot reach
+a stale factorization. A reused factorization returns the result of the same
+UMFPACK solve with the same factors as `lu(K) \ rhs`.
+
+Modes:
+
+- `:none`: no reuse; every solve is `lu(K) \ rhs` and nothing is stored;
+- `:numeric`: reuse of identical matrices only;
+- `:full`: in addition, a new matrix with the sparsity pattern and the
+  exact-zero entries of the replaced one is factorized by `lu!` into the
+  replaced factorization object, which keeps its symbolic analysis (column
+  ordering). The replaced entry is removed from the cache before it is
+  refactorized, so no stored factorization is ever modified. That the
+  symbolic analysis of UMFPACK depends only on the pattern and the zero
+  entries, and therefore that this gives the factors of `lu(K)`, is an
+  observed property verified by the tests, not a documented guarantee.
+
+`deepcopy` returns an empty cache with the same mode: the factorizations hold
+C memory that `deepcopy` cannot duplicate. The counters are reported by
+[`factorization_cache_statistics`](@ref).
+"""
+mutable struct SparseFactorizationCache
+    mode::Symbol
+    matrices::Dict{Symbol,SparseMatrixCSC{Float64,Int}}
+    factorizations::Dict{Symbol,_UmfpackLU}
+    solves::Int
+    reuses::Int
+    factorizations_computed::Int
+    symbolic_reuses::Int
+
+    function SparseFactorizationCache(; mode::Symbol = :full)
+        mode in (:none, :numeric, :full) || throw(ArgumentError(
+            "mode must be :none, :numeric or :full; got :$mode."
+        ))
+        return new(mode, Dict{Symbol,SparseMatrixCSC{Float64,Int}}(), Dict{Symbol,_UmfpackLU}(), 0, 0, 0, 0)
+    end
+end
+
+Base.deepcopy_internal(cache::SparseFactorizationCache, ::IdDict) = SparseFactorizationCache(mode = cache.mode)
 
 """
-    solve_classified_saddle(ops, L, b, gamma, r, g; rtol, atol=0) -> (u, p, multiplier)
+    factorization_cache_statistics(cache) -> NamedTuple
+
+Counters of a [`SparseFactorizationCache`](@ref): solves, reuses of a stored
+factorization, factorizations computed (of which with a reused symbolic
+analysis), the stored roles and the memory of the stored factors as reported
+by UMFPACK (numeric and symbolic objects) and of the stored matrix copies, in
+bytes.
+"""
+function factorization_cache_statistics(cache::SparseFactorizationCache)
+    factor_bytes = 0.0
+    for F in values(cache.factorizations)
+        unit = F.info[_UMFPACK_SIZE_OF_UNIT + 1]
+        sizes = F.info[_UMFPACK_NUMERIC_SIZE + 1] + F.info[_UMFPACK_SYMBOLIC_SIZE + 1]
+        isfinite(unit * sizes) && sizes > 0 && (factor_bytes += unit * sizes)
+    end
+    matrix_bytes = sum((sizeof(K.colptr) + sizeof(K.rowval) + sizeof(K.nzval) for K in values(cache.matrices)); init = 0)
+    return (
+        mode = cache.mode, solves = cache.solves, reuses = cache.reuses,
+        factorizations = cache.factorizations_computed, symbolic_reuses = cache.symbolic_reuses,
+        roles = sort!(collect(keys(cache.factorizations))),
+        factor_bytes = factor_bytes, matrix_bytes = matrix_bytes,
+    )
+end
+
+"""
+    empty_factorization_cache!(cache)
+
+Release every stored factorization (their C memory is freed immediately) and
+matrix copy. The counters are kept.
+"""
+function empty_factorization_cache!(cache::SparseFactorizationCache)
+    for F in values(cache.factorizations)
+        _release!(F)
+    end
+    empty!(cache.factorizations)
+    empty!(cache.matrices)
+    return cache
+end
+
+# The cache is the only owner of its factorizations, so their UMFPACK objects
+# can be freed as soon as an entry is dropped instead of waiting for the
+# garbage collector, which does not see their C memory.
+function _release!(F::_UmfpackLU)
+    finalize(F.numeric)
+    finalize(F.symbolic)
+    return nothing
+end
+
+_bits_equal(a::Vector{Float64}, b::Vector{Float64}) =
+    length(a) == length(b) && reinterpret(UInt64, a) == reinterpret(UInt64, b)
+
+_same_pattern(A::SparseMatrixCSC, B::SparseMatrixCSC) =
+    size(A) == size(B) && A.colptr == B.colptr && A.rowval == B.rowval
+
+_same_matrix(A::SparseMatrixCSC{Float64,Int}, B::SparseMatrixCSC{Float64,Int}) =
+    _same_pattern(A, B) && _bits_equal(A.nzval, B.nzval)
+
+function _same_zero_entries(A::SparseMatrixCSC{Float64,Int}, B::SparseMatrixCSC{Float64,Int})
+    @inbounds for k in eachindex(A.nzval, B.nzval)
+        iszero(A.nzval[k]) == iszero(B.nzval[k]) || return false
+    end
+    return true
+end
+
+raw"""
+    cached_sparse_solve(cache, role, K, rhs) -> x
+
+`K \ rhs` by a sparse LU factorization of `K`, reused from or stored in the
+entry `role` of `cache` (see [`SparseFactorizationCache`](@ref)). With
+`cache = nothing` it is `lu(K) \ rhs`.
+"""
+cached_sparse_solve(::Nothing, role::Symbol, K::SparseMatrixCSC{Float64,Int}, rhs::AbstractVector{Float64}) =
+    lu(K) \ rhs
+
+function cached_sparse_solve(cache::SparseFactorizationCache, role::Symbol, K::SparseMatrixCSC{Float64,Int},
+                             rhs::AbstractVector{Float64})
+    cache.solves += 1
+    if cache.mode === :none
+        cache.factorizations_computed += 1
+        return lu(K) \ rhs
+    end
+    stored = get(cache.matrices, role, nothing)
+    if stored !== nothing && _same_matrix(stored, K)
+        cache.reuses += 1
+        return cache.factorizations[role] \ rhs
+    end
+    # Remove the entry before anything else: a failure below leaves the role
+    # empty, never holding a factorization of another matrix.
+    previous = pop!(cache.factorizations, role, nothing)
+    pop!(cache.matrices, role, nothing)
+    F = if cache.mode === :full && previous !== nothing && stored !== nothing &&
+           _same_pattern(stored, K) && _same_zero_entries(stored, K)
+        cache.symbolic_reuses += 1
+        try
+            lu!(previous, K; reuse_symbolic = true)
+        catch
+            _release!(previous)
+            rethrow()
+        end
+    else
+        previous === nothing || _release!(previous)
+        lu(K)
+    end
+    cache.factorizations_computed += 1
+    cache.matrices[role] = copy(K)
+    cache.factorizations[role] = F
+    return F \ rhs
+end
+
+_saddle_solve(K::SparseMatrixCSC{Float64,Int}, rhs::AbstractVector{Float64}, cache = nothing, role::Symbol = :saddle) =
+    cached_sparse_solve(cache, role, K, rhs)
+_saddle_solve(K::AbstractMatrix, rhs::AbstractVector, cache = nothing, role::Symbol = :saddle) = Matrix(K) \ rhs
+
+"""
+    solve_classified_saddle(ops, L, b, gamma, r, g; rtol, atol=0, factorizations=nothing,
+                            role=:saddle) -> (u, p, multiplier)
 
 Solve `(I - b L) u + gamma H p = r`, `D u = g`. With a pressure face the
 system of [`build_classified_saddle_matrix`](@ref) is solved and
@@ -1010,6 +1191,10 @@ compatible, `|<1, g>_W| <= atol + rtol sum_K W_K |g_K|`, otherwise an
 exact arithmetic, is returned. In floating point `rtol` defaults to
 `64 n eps`, with `n` the number of cells, a bound on the rounding of the
 weighted sum; in exact arithmetic the data must be compatible exactly.
+
+The system is solved by a sparse LU factorization; with a
+[`SparseFactorizationCache`](@ref) `factorizations`, the factorization is
+reused from, or stored in, its entry `role`.
 """
 function solve_classified_saddle(
     ops::ClassifiedMACOperators,
@@ -1020,13 +1205,15 @@ function solve_classified_saddle(
     g::AbstractArray;
     rtol = nothing,
     atol::Real = 0,
+    factorizations = nothing,
+    role::Symbol = :saddle,
 )
     nu, nc = ops.nfree, length(ops.cell_volume)
     length(r) == nu || throw(DimensionMismatch("r must have length $nu."))
     length(g) == nc || throw(DimensionMismatch("g must have $nc cell values."))
     if _is_open(ops)
         K = build_classified_saddle_matrix(ops, L, b, gamma)
-        solution = _saddle_solve(K, vcat(r, vec(g)))
+        solution = _saddle_solve(K, vcat(r, vec(g)), factorizations, role)
         return (u = solution[1:nu], p = solution[nu + 1:end], multiplier = zero(eltype(solution)))
     end
     compatibility = classified_divergence_compatibility(ops, g)
@@ -1038,12 +1225,13 @@ function solve_classified_saddle(
         "The net prescribed outflow must equal the integral of the growth source."
     ))
     K = build_classified_gauged_saddle_matrix(ops, L, b, gamma)
-    solution = _saddle_solve(K, vcat(r, vec(g), zero(eltype(r))))
+    solution = _saddle_solve(K, vcat(r, vec(g), zero(eltype(r))), factorizations, role)
     return (u = solution[1:nu], p = solution[nu + 1:nu + nc], multiplier = solution[end])
 end
 
 """
-    solve_classified_pressure(ops, rhs; scale, rtol, atol=0) -> (p, multiplier)
+    solve_classified_pressure(ops, rhs; scale, rtol, atol=0, factorizations=nothing,
+                              role=:pressure) -> (p, multiplier)
 
 Solve `D H p = rhs` for a cell array `rhs`. With a pressure face `D H` is
 invertible and `multiplier = 0`. Without pressure faces `H 1 = 0` and the
@@ -1060,7 +1248,9 @@ enters the weighted sum; it defaults to `sum_K W_K |rhs_K|`, which is too
 small when `rhs` is the divergence `D w` of a large field `w` with cancelling
 face fluxes (then pass `sum_K W_K (|D| |w|)_K`). In floating point `rtol`
 defaults to `64 n eps`, with `n` the number of cells; in exact arithmetic the
-data must be compatible exactly.
+data must be compatible exactly. With a [`SparseFactorizationCache`](@ref)
+`factorizations`, the factorization of the (static) matrix is reused from, or
+stored in, its entry `role`.
 """
 function solve_classified_pressure(
     ops::ClassifiedMACOperators,
@@ -1068,12 +1258,14 @@ function solve_classified_pressure(
     scale = nothing,
     rtol = nothing,
     atol::Real = 0,
+    factorizations = nothing,
+    role::Symbol = :pressure,
 )
     nc = length(ops.cell_volume)
     length(rhs) == nc || throw(DimensionMismatch("rhs must have $nc cell values."))
     DH = sparse(ops.D * ops.H)
     if _is_open(ops)
-        return (p = _saddle_solve(DH, rhs), multiplier = zero(eltype(rhs)))
+        return (p = _saddle_solve(DH, rhs, factorizations, role), multiplier = zero(eltype(rhs)))
     end
     compatibility = classified_divergence_compatibility(ops, rhs)
     T = typeof(compatibility.scale)
@@ -1086,7 +1278,7 @@ function solve_classified_pressure(
     ))
     weight_row = sparse(reshape(T.(ops.cell_volume), 1, nc))
     K = [DH  sparse(ones(T, nc, 1)); weight_row  spzeros(T, 1, 1)]
-    solution = _saddle_solve(K, vcat(rhs, zero(T)))
+    solution = _saddle_solve(K, vcat(rhs, zero(T)), factorizations, role)
     return (p = solution[1:nc], multiplier = solution[end])
 end
 

@@ -280,7 +280,7 @@ the convection and the velocity gradient, and the same opening samples enter
 the donors of the transport, the resource operator and the traction load.
 """
 function _pc_freeze(boundary::ClassifiedDomainBoundaryData, phi, psi_p, psi_q, resource, U, V, t::Float64,
-                    context::IMEXContext)
+                    context::IMEXContext; viscous = nothing)
     metrics = context.metrics
     models = context.models
     ops = context.scheme_operators
@@ -332,9 +332,15 @@ function _pc_freeze(boundary::ClassifiedDomainBoundaryData, phi, psi_p, psi_q, r
         source_integral = _cell_integral(samples.resource_source, metrics)
     end
 
-    nu = zeros(Float64, Nx, Ny)
-    viscosity_field!(nu, models.viscosity, phi, metrics)
-    L = build_classified_viscous_operator(ops, nu)
+    # `viscous = (nu, L)`, when given, must be the viscosity of this `phi` and
+    # its viscous operator, already evaluated by the caller.
+    if viscous === nothing
+        nu = zeros(Float64, Nx, Ny)
+        viscosity_field!(nu, models.viscosity, phi, metrics)
+        L = build_classified_viscous_operator(ops, nu)
+    else
+        nu, L = viscous.nu, viscous.L
+    end
     u = classified_velocity_vector(ops, U, V)
     # The normal velocities of the prescribed faces: zero on the walls, the
     # inlet face values of the velocity arrays (b at the time of the arrays).
@@ -373,8 +379,9 @@ end
 # ALGEBRA OF THE CLASSIFIED OPERATORS
 # ==============================================================================
 
-function _pc_saddle_solve(ops::ClassifiedMACOperators, L, b::Float64, gamma::Float64, r::AbstractVector, g)
-    solution = solve_classified_saddle(ops, L, b, gamma, r, vec(g))
+function _pc_saddle_solve(ops::ClassifiedMACOperators, L, b::Float64, gamma::Float64, r::AbstractVector, g;
+                          factorizations = nothing, role::Symbol = :saddle)
+    solution = solve_classified_saddle(ops, L, b, gamma, r, vec(g); factorizations = factorizations, role = role)
     return solution.u, Float64(solution.multiplier)
 end
 
@@ -431,10 +438,10 @@ checked against the rounding bound
 and an incompatible right-hand side raises an `ArgumentError` instead of being
 absorbed by the gauge multiplier.
 """
-function _pc_pressure_solve(ops::ClassifiedMACOperators, rhs, acceleration, other)
+function _pc_pressure_solve(ops::ClassifiedMACOperators, rhs, acceleration, other; factorizations = nothing)
     a, b = other
     scale = sum(ops.cell_volume .* (abs.(ops.D) * abs.(acceleration) .+ abs.(a) .+ abs.(b)))
-    return solve_classified_pressure(ops, rhs; scale = scale).p
+    return solve_classified_pressure(ops, rhs; scale = scale, factorizations = factorizations).p
 end
 
 # ==============================================================================
