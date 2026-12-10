@@ -1,7 +1,7 @@
 name: Julia tests
 on:
   push:
-    branches: [main, feature/growth, feature/structure-preserving-fsi]
+    branches: [main, feature/structure-preserving-growth]
   pull_request:
 
 jobs:
