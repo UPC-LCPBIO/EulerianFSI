@@ -288,3 +288,69 @@ neither is adopted:
 Pinning one pressure would also move the absorption of rounding from the
 multiplier to one cell's divergence equation, which changes the realized
 divergence. It is not considered further.
+
+## P2 — assembly of unchanged operators
+
+### Changes
+
+**Viscous operator memo.** `ViscousOperatorMemo` lives in the workspace field
+`viscous_operators` and keeps the last two viscous operators, each with a
+private copy of its viscosity.
+- A viscosity equal bitwise to a stored one returns the stored operator. The
+  operator is a deterministic function of the viscosity and the fixed grid
+  operators.
+- It is used by the two operators of a step: `L(phi^n)` in the first
+  evaluation and `L(phi~)`, which the second evaluation reuses since P1.
+- The memoized operators are never modified. They are not handed to user
+  code: the exported tendency evaluation does not use the memo.
+
+**Saddle systems from equal data.** A saddle solve whose `(L, b, gamma)`
+(bitwise) and system kind equal those that assembled the stored entry of
+its role skips the assembly. The stored entry is the matrix the assembly
+would produce. Any other case assembles the matrix and goes through the
+matrix comparison of P1. The source copy is dropped whenever the entry is
+replaced.
+
+**The reference path.** Both are off with `factorization_reuse = :none`.
+
+### Equivalence
+
+**Class (1).**
+- The A/B matrix agrees bitwise with `282b480` (16/16).
+- The tests cover the memo:
+  - hits;
+  - capacity eviction;
+  - one ulp of viscosity is a new key;
+  - the operators equal a fresh assembly bitwise.
+- The tests cover the source check:
+  - equal data reuse;
+  - a change of `L`, `b` or `gamma`, or of one value of `L`, refactorizes;
+  - every solution equals the uncached one bitwise.
+- `channel_fluid` assembles its viscous operator once per run.
+
+### Measurements
+
+`results/p2_steps.csv`: median seconds per step, laptop, 1 thread.
+
+| case | N | P0 | P1 | P2 | P0→P2 | MiB/step |
+|---|---|---|---|---|---|---|
+| homogeneous_expansion | 64 | 0.161 | 0.032 | 0.023 | 7.0 | 54 |
+| homogeneous_expansion | 128 | 0.821 | 0.190 | 0.111 | 7.4 | 275 |
+| twisted_graded | 64 | 0.272 | 0.126 | 0.115 | 2.4 | 164 |
+| twisted_graded | 128 | 1.345 | 0.539 | 0.465 | 2.9 | 748 |
+| lid_driven_cavity | 64 | 0.481 | 0.428 | 0.424 | 1.13 | 713 |
+| open_cavity | 32 | 0.029 | 0.024 | 0.021 | 1.37 | 30 |
+| channel_pressure | 32 | 0.107 | 0.108 | 0.108 | 0.99 | 129 |
+| kolmogorov_coupled | 32 | 0.033 | 0.008 | 0.0067 | 5.0 | 18 |
+| kolmogorov_fluid_only | 32 | 0.027 | 0.0076 | 0.0064 | 4.3 | 18 |
+
+**Profile of homogeneous_expansion at N=128.**
+- resource LU numeric 30%;
+- GC 20%;
+- saddle triangular solves 18%;
+- freeze 9%.
+
+**Profile of twisted_graded at N=128.**
+- manufactured data 65%;
+- GC 13%;
+- resource LU 9%.
