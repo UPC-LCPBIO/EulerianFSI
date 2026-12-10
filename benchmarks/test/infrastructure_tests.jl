@@ -42,6 +42,14 @@ end
             @test abs(sum(w .* x .^ degree) - exact) <= 1e-13
         end
     end
+    # The averages use stored rules, bitwise equal to a fresh computation.
+    bits(v) = reinterpret(UInt64, v)
+    for n in 1:8
+        x, w = GB.gauss_legendre(n)
+        xs, ws = GB._stored_gauss_legendre(n)
+        @test bits(xs) == bits(x) && bits(ws) == bits(w)
+        @test GB._stored_gauss_legendre(n)[1] === xs
+    end
     @test GB.interval_average(x -> x^3, 0.0, 2.0, 2) ≈ 2.0 atol=1e-14
     grid = generate_grid(1.0, 1.0, 4, 4; stretch_x=:uniform, stretch_y=:uniform)
     A = GB.cell_averages((x, y) -> x^2 * y, grid; n=2)

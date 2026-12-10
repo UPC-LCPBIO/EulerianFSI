@@ -18,9 +18,18 @@ function gauss_legendre(n::Integer)
     return nodes, weights
 end
 
+# Rules already computed, by number of points. `gauss_legendre` is
+# deterministic, so a stored rule is the rule a new computation would return;
+# the averages below only read it.
+const _GAUSS_LEGENDRE_RULES = Dict{Int,Tuple{Vector{Float64},Vector{Float64}}}()
+const _GAUSS_LEGENDRE_LOCK = ReentrantLock()
+
+_stored_gauss_legendre(n::Integer) =
+    lock(() -> get!(() -> gauss_legendre(n), _GAUSS_LEGENDRE_RULES, Int(n)), _GAUSS_LEGENDRE_LOCK)
+
 """Average of `f(x)` over `[a, b]` with an `n`-point Gauss rule, normalized as in `cell_average`."""
 function interval_average(f, a::Real, b::Real, n::Integer=8)
-    x, w = gauss_legendre(n)
+    x, w = _stored_gauss_legendre(n)
     mid, half = (a + b) / 2, (b - a) / 2
     return sum(w[k] * f(mid + half * x[k]) for k in eachindex(x)) / sum(w)
 end
@@ -36,7 +45,7 @@ exactly; this keeps the cell averages of an indicator admissible without any
 clipping. Other constants are reproduced up to rounding.
 """
 function cell_average(f, x0::Real, x1::Real, y0::Real, y1::Real, n::Integer=8)
-    x, w = gauss_legendre(n)
+    x, w = _stored_gauss_legendre(n)
     mx, hx = (x0 + x1) / 2, (x1 - x0) / 2
     my, hy = (y0 + y1) / 2, (y1 - y0) / 2
     total = 0.0
