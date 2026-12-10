@@ -125,3 +125,166 @@ the A/B comparisons.
 4. Resource factorizations: about 8 %.
 5. Closed cavities: the bordered gauge makes their factorization about 4×
    costlier.
+
+## P1 — redundant work
+
+### Changes
+
+**Factorization cache.** `SparseFactorizationCache` (in
+`ClassifiedBoundaryOperators`) is owned by `PredictorCorrectorWorkspace` and
+has one entry per role:
+- `:predictor`, `:corrector`, `:resource_predictor`, `:resource_corrector`,
+  `:pressure`, `:compatible`.
+
+Each entry is a private copy of the matrix and its UMFPACK factorization:
+- A matrix that equals the stored one bitwise (pattern and values) reuses the
+  factorization.
+- Any other matrix replaces the entry.
+- With the mode `:full`, a matrix with the same pattern and the same
+  exact-zero entries is refactorized with `lu!`, which keeps the symbolic
+  analysis. The old entry is removed from the cache first.
+- The scheme option `factorization_reuse = :none | :numeric | :full` (default
+  `:full`) selects the mode. `:none` is the original path, a fresh `lu` per
+  solve.
+- `deepcopy` of the cache gives an empty cache. UMFPACK objects hold C
+  memory: a copied pointer would be freed by the original's finalizer.
+- Dropped entries are freed at once (`finalize`), not left to the collector,
+  which does not see their C memory.
+
+**Viscous operator of φ~.** It is now assembled once per step instead of twice:
+the second freeze receives `(nu_t, L_t)` from the predictor. The values are the
+same, because the same function is applied to the same array.
+
+**Diagnostic pressure and initial projection.** Both solve through the same
+cache (roles `:pressure` and `:compatible`). Their matrices are static.
+
+**Quadrature (benchmark side).** The Gauss–Legendre rules are memoized by
+order. They were recomputed by an eigen-solve for every sub-cell average.
+
+### Equivalence
+
+**Class (1), bitwise identical.**
+- The A/B matrix (16 configurations) agrees bitwise with the archived
+  `282b480` tree in every final field, the Ψ cache, the diagnostic pressure,
+  the final time and every step report (`run_ab_matrix.sh`,
+  `compare_ab_matrix.sh`). The rejected-step configurations do reject steps:
+  24 and 12 rejections.
+- The Gauss–Legendre memoization was part of this run; `twisted_graded16` and
+  `twisted_uniform16` are bitwise identical.
+- `test/linear_solver_cache_tests.jl`, unit level:
+  - reuse, replacement, symbolic reuse;
+  - a ±0 sign flip is a new key, and a new exact zero is no symbolic reuse;
+  - a singular matrix leaves the role empty;
+  - the cache owns its key copy;
+  - `deepcopy` gives an empty cache;
+  - `:numeric` and `:none` modes.
+- `test/linear_solver_cache_tests.jl`, trajectories: every regression
+  configuration with `:none`, `:numeric` and `:full` (bitwise fields, Ψ,
+  pressure, reports and ledgers), continuation in a deep-copied workspace,
+  and a restored scheme cache in a fresh workspace.
+
+### Measurements
+
+`results/p1_steps.csv`: same protocol as P0, 1 Julia thread, 1 BLAS thread,
+laptop. Median seconds per step and allocation per step.
+
+| case | N | P0 s/step | P1 s/step | speedup | P0 MiB/step | P1 MiB/step | factorizations/step | reuses/step | cached factors MiB |
+|---|---|---|---|---|---|---|---|---|---|
+| homogeneous_expansion | 64 | 0.161 | 0.032 | 5.0 | 166 | 86 | 2.15 | 1.90 | 37.8 |
+| homogeneous_expansion | 128 | 0.821 | 0.190 | 4.3 | 720 | 393 | 2.30 | 1.80 | 199.6 |
+| twisted_graded | 64 | 0.272 | 0.126 | 2.2 | 317 | 197 | 2.15 | 1.90 | 37.8 |
+| twisted_graded | 128 | 1.345 | 0.539 | 2.5 | 1363 | 866 | 2.30 | 1.80 | 198.8 |
+| twisted_uniform | 64 | 0.214 | 0.094 | 2.3 | 233 | 151 | 2.15 | 1.90 | 37.8 |
+| lid_driven_cavity | 32 | 0.053 | 0.047 | 1.13 | 81 | 75 | 4.03 | 0 | 6.8 |
+| lid_driven_cavity | 64 | 0.481 | 0.428 | 1.13 | 734 | 712 | 4.05 | 0 | 37.8 |
+| open_cavity | 32 | 0.029 | 0.024 | 1.24 | 35 | 29 | 4.03 | 0 | 5.7 |
+| channel_pressure | 16 | 0.023 | 0.019 | 1.20 | 34 | 28 | 4.03 | 0 | 4.9 |
+| channel_pressure | 32 | 0.107 | 0.108 | 0.99 | 149 | 127 | 4.05 | 0 | 28.0 |
+| kolmogorov_coupled | 32 | 0.033 | 0.008 | 4.2 | 38 | 25 | 2.77 | 1.25 | 6.8 |
+| kolmogorov_fluid_only | 32 | 0.027 | 0.008 | 3.6 | 37 | 25 | 2.77 | 1.25 | 6.8 |
+
+**Constant viscosity and a fixed step.** After the first step only the two
+resource systems are factorized. Their pattern is unchanged, so their
+symbolic analysis is reused.
+
+**Variable viscosity.** All four systems change every step. The symbolic
+reuse saves the ordering, about 6–10% of a saddle LU. The speedup of
+1.1–1.2× also includes the single viscous assembly.
+
+**Memory.** The cache holds factors of four systems. At N=128 the UMFPACK
+numeric and symbolic sizes are 200 MiB, plus matrix copies.
+- Peak RSS (VmHWM) is 1379 MiB at N=128 against 1298 MiB at P0 for
+  homogeneous_expansion.
+- For twisted_graded it is 1389 MiB against 1467 MiB: the lower allocation
+  offsets the cache.
+- The persistent overhead is about 1.6 KiB per cell at N=128 (200 MiB /
+  128²). It grows with the fill (fill ratio 8 / 12.6 / 17.4 at N = 32 / 64 /
+  128).
+- Projection to N=256, to be checked by measurement: about 4× the cells
+  times a fill ratio near 22–24, about 1.1 GiB of cached factors.
+- `factorization_reuse = :numeric` keeps the same entries; only `:none`
+  stores nothing.
+
+### Profile after P1 (awake samples, exclusive categories)
+
+**homogeneous_expansion 128**
+- GC 25%;
+- resource LU numeric 21%;
+- saddle triangular solves 13%;
+- viscous assembly 11%;
+- saddle assembly 7%;
+- freeze 6%.
+
+**twisted_graded 128**
+- manufactured forcing 61%;
+- GC 16%;
+- resource LU 7%.
+
+The manufactured forcing is now the dominant cost of the twisted expansion
+(P4).
+
+**lid_driven_cavity 64**
+- saddle LU numeric 40%;
+- unwound BLAS kernels 51% (the dense frontal matrices of the saddle LU).
+
+**open_cavity, channel**
+- saddle LU numeric 46–62%;
+- GC 12–25%.
+
+**Next.** For variable viscosity the remaining cost is the numeric saddle
+factorization itself. No class-(1) change removes it; it is the subject of
+the ordering study and of P5. The closed cavity's dense kernels are
+investigated with `umfpack_options.jl`.
+
+### UMFPACK strategy and ordering
+
+Source: `umfpack_options.jl` and `results/umfpack_options.csv`, using the
+predictor saddle matrix of step 2.
+- The default (unsymmetric strategy, AMD ordering) is the fastest
+  everywhere except the closed cavity.
+- Every other setting changes the pivot sequence, so it is class (2): the
+  relative difference from the default solution is 1e-14 to 1e-11.
+
+| case | N | default LU s | fill | flops | largest front | dense rows/cols | best alternative |
+|---|---|---|---|---|---|---|---|
+| lid_driven_cavity | 32 | 0.021 | 7.3 | 1.0e7 | 398×465 | 1/1 | symmetric+METIS 0.019 |
+| lid_driven_cavity | 64 | 0.212 | 11.4 | 1.4e8 | 752×936 | 1/1 | symmetric+METIS 0.139 (fill 21.5) |
+| open_cavity | 64 | 0.046 | 9.8 | 9.7e7 | 226×324 | 0/0 | none |
+| channel_pressure | 32 | 0.042 | 8.9 | 6.9e7 | 172×247 | 0/0 | none |
+
+**The closed-domain bordered matrix.** It costs about 4.6× the open one at
+similar flops.
+- The gauge border is one dense row and one dense column, and it makes the
+  largest frontal matrix about 10× larger.
+- The time goes to those dense fronts (the unwound BLAS samples of the
+  profile).
+
+**Remedies.** Both change rounding, so both are class (2) at least, and
+neither is adopted:
+- another ordering: symmetric strategy with METIS, 1.5× at N=64, at twice
+  the memory;
+- another treatment of the gauge, for example pinning one pressure.
+
+Pinning one pressure would also move the absorption of rounding from the
+multiplier to one cell's divergence equation, which changes the realized
+divergence. It is not considered further.

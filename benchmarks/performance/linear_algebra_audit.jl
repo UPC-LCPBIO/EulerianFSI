@@ -32,26 +32,30 @@ const HARNESS_OPTIONS = ("case", "N", "steps", "total_steps", "blas_threads", "t
 const CAPTURED = Any[]
 
 """Wrap the two solve functions of the loaded EulerianFSI so that each call records its matrix."""
+# The captured solves are always fresh factorizations (the audit studies the
+# systems, not the reuse); trees with a factorization cache pass it and the
+# role to the solves, whose signatures are matched here.
 function install_capture!()
     E = solver_package()
     CBO = E.ClassifiedBoundaryOperators
     TI = E.TimeIntegrationIMEX
-    Core.eval(CBO, quote
-        function _saddle_solve(K::SparseMatrixCSC{Float64,Int}, rhs::AbstractVector{Float64})
-            x = lu(K) \ rhs
-            push!($CAPTURED, (role=:saddle, K=copy(K), rhs=copy(rhs), x=copy(x)))
-            return x
-        end
-    end)
-    Core.eval(TI, quote
-        function _pc_resource_solve(A, b::Float64, rhs::AbstractVector)
-            n = length(rhs)
-            K = sparse(1.0I, n, n) - b * A
-            x = lu(K) \ rhs
-            push!($CAPTURED, (role=:resource, K=copy(K), rhs=copy(rhs), x=copy(x)))
-            return x
-        end
-    end)
+    cached = isdefined(CBO, :cached_sparse_solve)
+    saddle_arguments = cached ? :((K::SparseMatrixCSC{Float64,Int}, rhs::AbstractVector{Float64}, cache, role::Symbol)) :
+                                :((K::SparseMatrixCSC{Float64,Int}, rhs::AbstractVector{Float64}))
+    resource_arguments = cached ? :((A, b::Float64, rhs::AbstractVector, cache, role::Symbol)) :
+                                  :((A, b::Float64, rhs::AbstractVector))
+    Core.eval(CBO, Expr(:function, Expr(:call, :_saddle_solve, saddle_arguments.args...), quote
+        x = lu(K) \ rhs
+        push!($CAPTURED, (role=:saddle, K=copy(K), rhs=copy(rhs), x=copy(x)))
+        return x
+    end))
+    Core.eval(TI, Expr(:function, Expr(:call, :_pc_resource_solve, resource_arguments.args...), quote
+        n = length(rhs)
+        K = sparse(1.0I, n, n) - b * A
+        x = lu(K) \ rhs
+        push!($CAPTURED, (role=:resource, K=copy(K), rhs=copy(rhs), x=copy(x)))
+        return x
+    end))
     return nothing
 end
 

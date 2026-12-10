@@ -60,6 +60,12 @@ function main(args)
     total_samples = max(1, sum(values(profile); init=0))
 
     ops = sim.context.scheme_operators
+    # Counters of the factorization cache of the tree, when it has one
+    # (cumulative over the warm-up-free run: timed and profiled steps).
+    pc = sim.work.predictor_corrector
+    cache = hasproperty(pc, :factorizations) ?
+        solver_package().ClassifiedBoundaryOperators.factorization_cache_statistics(pc.factorizations) : nothing
+    total_steps_run = sim.controller.steps
     row = (;
         label=option(options, "label", ""), case=case, N=N, Nx=sim.metrics.Nx, Ny=sim.metrics.Ny,
         velocity_unknowns=ops.nfree, cells=length(ops.cell_volume),
@@ -73,6 +79,11 @@ function main(args)
         bytes_per_step=run.bytes / taken, gc_fraction=run.gc_seconds / run.seconds,
         rss_start_mib=memory_start.rss_mib, rss_built_mib=memory_built.rss_mib,
         rss_end_mib=memory_run.rss_mib, peak_rss_mib=memory_run.peak_rss_mib,
+        factorizations_per_step=cache === nothing ? NaN : cache.factorizations / total_steps_run,
+        reuses_per_step=cache === nothing ? NaN : cache.reuses / total_steps_run,
+        symbolic_reuses_per_step=cache === nothing ? NaN : cache.symbolic_reuses / total_steps_run,
+        cached_factor_mib=cache === nothing ? NaN : cache.factor_bytes / 2^20,
+        cached_matrix_mib=cache === nothing ? NaN : cache.matrix_bytes / 2^20,
         profile_samples=sum(values(profile); init=0),
         (Symbol("prof_" * replace(c, ':' => '_')) => profile_steps > 0 ? get(profile, c, 0) / total_samples : NaN
          for c in PROFILE_CATEGORIES)...,

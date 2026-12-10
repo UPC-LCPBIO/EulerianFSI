@@ -13,6 +13,9 @@ builder, and write only to the directories they are given.
 - `linear_algebra_audit.jl`: the sparse systems factorized by the scheme
   (sizes, UMFPACK fill and memory, timing, repetition of matrices between
   steps, symbolic-reuse equality).
+- `umfpack_options.jl`: factorization time, fill, flops, front sizes and
+  solution differences of the saddle matrix of a case under other UMFPACK
+  strategies and orderings (all of which change the rounding).
 - `ab_compare.jl`: state dumps of two source trees on the same step sequence
   and their bitwise comparison.
 - `ab_matrix.txt`, `run_ab_matrix.sh`, `compare_ab_matrix.sh`: the set of
