@@ -565,11 +565,14 @@ mutable struct PredictorCorrectorWorkspace
     # their exact matrices and never carry state between steps; see
     # `SparseFactorizationCache`.
     factorizations::SparseFactorizationCache
+    # The last viscous operators, keyed by their viscosities; see
+    # `ViscousOperatorMemo`.
+    viscous_operators::ViscousOperatorMemo
 end
 
 PredictorCorrectorWorkspace(Nx::Int, Ny::Int) = PredictorCorrectorWorkspace(
     zeros(Nx, Ny), zeros(Nx, Ny), zeros(Nx, Ny), zeros(Nx, Ny), zeros(Nx, Ny),
-    zeros(Nx, Ny), zeros(Nx, Ny), false, 0, SparseFactorizationCache(),
+    zeros(Nx, Ny), zeros(Nx, Ny), false, 0, SparseFactorizationCache(), ViscousOperatorMemo(),
 )
 
 mutable struct IMEXWorkspace

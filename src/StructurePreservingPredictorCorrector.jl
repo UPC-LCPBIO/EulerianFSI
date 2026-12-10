@@ -955,8 +955,10 @@ All frozen quantities of one evaluation at the state
 `StructurePreservingPredictorCorrector`. The boundary data are sampled once,
 at `t`.
 """
-_pc_freeze(phi, psi_p, psi_q, resource, U, V, t::Float64, context::IMEXContext; viscous = nothing) =
-    _pc_freeze(_pc_boundary(context), phi, psi_p, psi_q, resource, U, V, t, context; viscous = viscous)
+_pc_freeze(phi, psi_p, psi_q, resource, U, V, t::Float64, context::IMEXContext; viscous = nothing,
+           viscous_memo = nothing) =
+    _pc_freeze(_pc_boundary(context), phi, psi_p, psi_q, resource, U, V, t, context; viscous = viscous,
+               viscous_memo = viscous_memo)
 
 function _pc_growth(phi, resource, context::IMEXContext)
     G = zeros(Float64, size(phi))
@@ -1124,6 +1126,9 @@ function _integrate_step_predictor_corrector!(
     boundary = _pc_boundary(context)
     pc = work.predictor_corrector
     factorizations = _pc_factorizations(scheme, pc)
+    # The viscous operators are memoized with the factorizations (not with
+    # factorization_reuse = :none, the reference path).
+    viscous_memo = factorizations === nothing ? nothing : pc.viscous_operators
     Nx, Ny = metrics.Nx, metrics.Ny
     volume = ops.cell_volume
 
@@ -1145,7 +1150,7 @@ function _integrate_step_predictor_corrector!(
     V_n = copy(state.V)
 
     # Evaluation at (Y^n, t^n).
-    Fn = _pc_freeze(phi_n, psi_p_n, psi_q_n, c_n, U_n, V_n, t, context)
+    Fn = _pc_freeze(phi_n, psi_p_n, psi_q_n, c_n, U_n, V_n, t, context; viscous_memo = viscous_memo)
     initial_constraint = _pc_check_compatible(Fn.divergence, Fn.G, context)
 
     # Predictor.
@@ -1163,7 +1168,7 @@ function _integrate_step_predictor_corrector!(
     G_t = _pc_growth(phi_t, c_t, context)
     nu_t = zeros(Float64, Nx, Ny)
     viscosity_field!(nu_t, context.models.viscosity, phi_t, metrics)
-    L_t = _pc_viscous_operator(ops, nu_t)
+    L_t = _pc_viscous_operator(ops, nu_t, viscous_memo)
     # Inlet velocities at t^{n+1}, for the constraint of both stages.
     b_1 = _pc_inlet_velocity(boundary, context, t + dt)
     u_t, gauge_t = _pc_saddle_solve(ops, L_t, dt, dt, Fn.u .+ dt .* Fn.E, _pc_constraint(G_t, ops, b_1);

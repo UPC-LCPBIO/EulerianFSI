@@ -118,6 +118,52 @@ end
     @test _bitwise(cached_sparse_solve(cache, :a, K1, rhs), reference(K1))
 end
 
+@testset "Viscous operator memo and saddle systems assembled from equal data" begin
+    c = _reg_configuration(:closed_cavity)
+    context = build_imex_context(c.metrics, c.models;
+                                 numerics=IMEXNumerics(scheme=StructurePreservingPredictorCorrector(boundary=c.boundary)))
+    ops = context.scheme_operators
+    Nx, Ny = c.metrics.Nx, c.metrics.Ny
+    nu1 = [0.05 + 0.01 * sin(i + 2j) for i in 1:Nx, j in 1:Ny]
+    nu2 = nu1 .* 1.5
+    nu3 = nu1 .+ 0.01
+    fresh(nu) = build_classified_viscous_operator(ops, nu)
+    same(A, B) = A.colptr == B.colptr && A.rowval == B.rowval && _bitwise(A.nzval, B.nzval)
+
+    memo = ViscousOperatorMemo()
+    L1 = memoized_viscous_operator(memo, ops, nu1)
+    @test same(L1, fresh(nu1))
+    @test memoized_viscous_operator(memo, ops, copy(nu1)) === L1
+    L2 = memoized_viscous_operator(memo, ops, nu2)
+    @test same(L2, fresh(nu2)) && memoized_viscous_operator(memo, ops, nu1) === L1
+    memoized_viscous_operator(memo, ops, nu3)                 # evicts nu1 (capacity 2)
+    @test memoized_viscous_operator(memo, ops, nu1) !== L1
+    @test (memo.hits, memo.assemblies) == (2, 4)
+    nu_next = copy(nu1); nu_next[1] = nextfloat(nu1[1])          # one ulp is another key
+    @test memoized_viscous_operator(memo, ops, nu_next) !== memoized_viscous_operator(memo, ops, nu1)
+    @test memoized_viscous_operator(nothing, ops, nu1) !== L1
+
+    # Saddle solves: data equal to those of the stored entry skip the
+    # assembly; any change of L, b or gamma assembles and refactorizes.
+    nu_count = length(ops.cell_volume)
+    r = [0.1 * cos(k) for k in 1:ops.nfree]
+    g = zeros(nu_count)
+    reference(L, b, gamma) = solve_classified_saddle(ops, L, b, gamma, r, g)
+    cache = SparseFactorizationCache()
+    solve(L, b, gamma) = solve_classified_saddle(ops, L, b, gamma, r, g; factorizations=cache, role=:s)
+    bits_of(x) = vcat(x.u, x.p, [x.multiplier])
+    for (L, b, gamma) in ((L1, 0.01, 0.01), (L1, 0.01, 0.01), (copy(L1), 0.01, 0.01), (L2, 0.01, 0.01),
+                          (L2, 0.005, 0.01), (L2, 0.005, 0.02), (L2, 0.005, 0.02))
+        @test _bitwise(bits_of(solve(L, b, gamma)), bits_of(reference(L, b, gamma)))
+    end
+    s = factorization_cache_statistics(cache)
+    @test (s.solves, s.reuses, s.factorizations) == (7, 3, 4)
+    # A modified operator with the same pattern is not taken for the stored one.
+    L4 = copy(L2); nonzeros(L4)[1] *= 2
+    @test _bitwise(bits_of(solve(L4, 0.005, 0.02)), bits_of(reference(L4, 0.005, 0.02)))
+    @test factorization_cache_statistics(cache).reuses == 3
+end
+
 # Trajectory of a regression configuration with a given reuse mode: the final
 # fields, the step reports, the diagnostic pressure and the cache counters.
 function _cache_run(name::Symbol, mode::Symbol; steps=nothing, work=nothing, state=nothing, t0=nothing)
@@ -178,6 +224,9 @@ end
     fluid = _cache_run(:channel_fluid, :full)
     steps = length(fluid.reports)
     @test fluid.statistics.reuses >= 2 * (steps - 1)
+    memo = fluid.work.predictor_corrector.viscous_operators
+    @test memo.assemblies == 1 && memo.hits >= 2 * steps - 1
+    @test _cache_run(:channel_fluid, :none).work.predictor_corrector.viscous_operators.assemblies == 0
     # Variable viscosity: the saddle systems change every step; their symbolic
     # analyses are reused.
     solid = _cache_run(:channel_solid, :full)

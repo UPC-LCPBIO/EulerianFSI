@@ -280,7 +280,7 @@ the convection and the velocity gradient, and the same opening samples enter
 the donors of the transport, the resource operator and the traction load.
 """
 function _pc_freeze(boundary::ClassifiedDomainBoundaryData, phi, psi_p, psi_q, resource, U, V, t::Float64,
-                    context::IMEXContext; viscous = nothing)
+                    context::IMEXContext; viscous = nothing, viscous_memo = nothing)
     metrics = context.metrics
     models = context.models
     ops = context.scheme_operators
@@ -337,7 +337,7 @@ function _pc_freeze(boundary::ClassifiedDomainBoundaryData, phi, psi_p, psi_q, r
     if viscous === nothing
         nu = zeros(Float64, Nx, Ny)
         viscosity_field!(nu, models.viscosity, phi, metrics)
-        L = build_classified_viscous_operator(ops, nu)
+        L = memoized_viscous_operator(viscous_memo, ops, nu)
     else
         nu, L = viscous.nu, viscous.L
     end
@@ -385,7 +385,7 @@ function _pc_saddle_solve(ops::ClassifiedMACOperators, L, b::Float64, gamma::Flo
     return solution.u, Float64(solution.multiplier)
 end
 
-_pc_viscous_operator(ops::ClassifiedMACOperators, nu) = build_classified_viscous_operator(ops, nu)
+_pc_viscous_operator(ops::ClassifiedMACOperators, nu, memo = nothing) = memoized_viscous_operator(memo, ops, nu)
 _pc_velocity_vector(ops::ClassifiedMACOperators, U, V) = classified_velocity_vector(ops, U, V)
 _pc_velocity_arrays!(U, V, ops::ClassifiedMACOperators, u) = classified_velocity_arrays!(U, V, ops, u)
 _pc_velocity_arrays!(U, V, ops::ClassifiedMACOperators, u, b::AbstractVector) =
