@@ -1,0 +1,20 @@
+# A/B configurations: name, then the options of ab_compare.jl --mode=dump.
+# Short runs of every case: constant and variable viscosity, open, closed,
+# partially open, pressure-driven and inlet-driven domains, growth and no
+# growth, fluid-only, a checkpoint restart and runs with step rejections.
+homogeneous16        --case=homogeneous_expansion --N=16 --steps=30
+homogeneous32_restart --case=homogeneous_expansion --N=32 --steps=20 --restart_at=10
+twisted_graded16     --case=twisted_graded --N=16 --steps=20
+twisted_uniform16    --case=twisted_uniform --N=16 --steps=20
+lid32                --case=lid_driven_cavity --N=32 --steps=30
+lid32_lambda10       --case=lid_driven_cavity --N=32 --steps=30 --Lambda_mu=10.0
+lid32_restart        --case=lid_driven_cavity --N=32 --steps=30 --restart_at=15
+lid32_rejections     --case=lid_driven_cavity --N=32 --steps=20 --cfl_max=0.2 --cfl_target=0.95
+lid16_fluid          --case=lid_driven_cavity --N=16 --steps=30 --solid=false
+open_cavity32        --case=open_cavity --N=32 --steps=30
+open_cavity32_lambda10 --case=open_cavity --N=32 --steps=30 --Lambda_mu=10.0
+channel_pressure16   --case=channel_pressure --N=16 --steps=30
+channel_velocity16   --case=channel_velocity --N=16 --steps=30
+channel_velocity16_rejections --case=channel_velocity --N=16 --steps=20 --cfl_max=0.2 --cfl_target=0.95
+kolmogorov_coupled16 --case=kolmogorov_coupled --N=16 --steps=30
+kolmogorov_fluid16   --case=kolmogorov_fluid_only --N=16 --steps=30

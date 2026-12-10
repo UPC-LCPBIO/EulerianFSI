@@ -15,6 +15,10 @@ builder, and write only to the directories they are given.
   steps, symbolic-reuse equality).
 - `ab_compare.jl`: state dumps of two source trees on the same step sequence
   and their bitwise comparison.
+- `ab_matrix.txt`, `run_ab_matrix.sh`, `compare_ab_matrix.sh`: the set of
+  configurations compared after every change of the solver (every boundary
+  class, constant and variable viscosity, fluid-only, a checkpoint restart and
+  runs with step rejections), dumped for one tree and compared between two.
 - `CAMPAIGN_LOG.md`: measurements, decisions and remaining work.
 - `results/`: raw measurements (CSV).
 
@@ -38,6 +42,11 @@ case parameters.
     julia -t 1 --project=benchmarks benchmarks/performance/ab_compare.jl \
         --mode=dump --case=open_cavity --N=32 --steps=20 --out=/tmp/ab/new
     julia benchmarks/performance/ab_compare.jl --mode=compare --a=/tmp/ab/base --b=/tmp/ab/new
+
+    # The whole A/B matrix (one Julia process at a time; JULIA_THREADS, default 1)
+    benchmarks/performance/run_ab_matrix.sh /path/to/baseline /tmp/ab/base
+    benchmarks/performance/run_ab_matrix.sh . /tmp/ab/new
+    benchmarks/performance/compare_ab_matrix.sh /tmp/ab/base /tmp/ab/new /tmp/ab/comparison.csv
 
 Cases: `homogeneous_expansion`, `twisted_uniform`, `twisted_graded`,
 `lid_driven_cavity`, `open_cavity`, `channel_pressure`, `channel_velocity`,
