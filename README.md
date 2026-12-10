@@ -62,7 +62,8 @@ julia --project=. -e 'using Pkg; Pkg.instantiate()'
   constitutive closures, time integration).
 - `benchmarks/`: benchmarks of `StructurePreservingPredictorCorrector`, one
   directory per benchmark, with shared utilities, references, tests and
-  their own environment (see [Growth benchmarks](#growth-benchmarks)).
+  their own environment (see the [benchmark guide](benchmarks/README.md) and
+  [Growth benchmarks](#growth-benchmarks)).
 - `benchmarks/legacy/`: earlier simulation drivers and a convergence
   post-processor, run in the root environment.
 - `data/benchmarks/`: a digitized reference trajectory for the lid-driven
@@ -755,7 +756,8 @@ diagnostics, in that order) and runs its studies, with independent
 references and shared utilities. It has its own environment, which adds
 ForwardDiff (for the manufactured solutions), SHA and TOML and takes the
 package from this repository. The solver's `Project.toml` and
-`Manifest.toml` are not changed. From the repository root:
+`Manifest.toml` are not changed. The [benchmark guide](benchmarks/README.md)
+explains how to run, modify and extend them. From the repository root:
 
 ```bash
 julia --project=benchmarks -e 'using Pkg; Pkg.instantiate()'
