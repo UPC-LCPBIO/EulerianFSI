@@ -3,11 +3,13 @@ using Test
 @testset "Biofilm growth driver: process exit status" begin
     root = dirname(@__DIR__)
     driver = joinpath(root, "benchmarks", "legacy", "run_biofilm_growth.jl")
-    run_driver(args, output_root) = run(ignorestatus(pipeline(
-        `$(Base.julia_cmd()) --project=$root $driver $args --output-root=$output_root`;
+    # ignorestatus is applied to the Cmd itself: Julia 1.12 has no method for the
+    # CmdRedirect returned by pipeline.
+    run_driver(args, output_root) = run(pipeline(
+        ignorestatus(`$(Base.julia_cmd()) --project=$root $driver $args --output-root=$output_root`);
         stdout=devnull,
         stderr=devnull,
-    ))).exitcode
+    )).exitcode
 
     mktempdir() do output_root
         # A completed run exits with status 0.
