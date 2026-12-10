@@ -60,11 +60,11 @@ julia --project=. -e 'using Pkg; Pkg.instantiate()'
 
 - `src/`: solver modules (grid, operators, projection, transport,
   constitutive closures, time integration).
+- `benchmarks/`: benchmarks of `StructurePreservingPredictorCorrector`, one
+  directory per benchmark, with shared utilities, references, tests and
+  their own environment (see [Growth benchmarks](#growth-benchmarks)).
 - `benchmarks/legacy/`: earlier simulation drivers and a convergence
   post-processor, run in the root environment.
-- `scripts/benchmarks/growth/`: benchmarks of
-  `StructurePreservingPredictorCorrector`, with their own environment,
-  references and tests (see [Growth benchmarks](#growth-benchmarks)).
 - `data/benchmarks/`: a digitized reference trajectory for the lid-driven
   cavity [3].
 - `test/`: unit, property and temporal-convergence tests.
@@ -747,21 +747,25 @@ The tests check the following in Float64:
 
 ## Growth benchmarks
 
-`scripts/benchmarks/growth/` contains drivers, independent references and
-diagnostics for `StructurePreservingPredictorCorrector` on its verified
-configurations. It has its own environment, which adds ForwardDiff (for the
-manufactured solutions), SHA and TOML. The solver's `Project.toml` and
+`benchmarks/` contains the benchmarks of
+`StructurePreservingPredictorCorrector` on its verified configurations: one
+directory per benchmark, whose script `run.jl` defines the case (parameters,
+domain, initial and boundary data, models, scheme, time integration and
+diagnostics, in that order) and runs its studies, with independent
+references and shared utilities. It has its own environment, which adds
+ForwardDiff (for the manufactured solutions), SHA and TOML and takes the
+package from this repository. The solver's `Project.toml` and
 `Manifest.toml` are not changed. From the repository root:
 
 ```bash
-julia --project=scripts/benchmarks/growth -e 'using Pkg; Pkg.instantiate()'
-julia --project=scripts/benchmarks/growth scripts/benchmarks/growth/test/runtests.jl
-julia --project=scripts/benchmarks/growth scripts/benchmarks/growth/run_homogeneous_expansion.jl --variant=time
-julia --project=scripts/benchmarks/growth scripts/benchmarks/growth/run_twisted_expansion.jl --phase=graded --study=smoke
-julia --project=scripts/benchmarks/growth scripts/benchmarks/growth/run_kolmogorov_strip.jl --mode=smoke
-julia --project=scripts/benchmarks/growth scripts/benchmarks/growth/run_lid_driven_cavity.jl --mode=smoke
-julia --project=scripts/benchmarks/growth scripts/benchmarks/growth/run_open_cavity.jl --mode=smoke
-julia --project=scripts/benchmarks/growth scripts/benchmarks/growth/run_channel_obstruction.jl --mode=smoke
+julia --project=benchmarks -e 'using Pkg; Pkg.instantiate()'
+julia --project=benchmarks benchmarks/test/runtests.jl
+julia --project=benchmarks benchmarks/homogeneous_expansion/run.jl --mode=time
+julia --project=benchmarks benchmarks/twisted_expansion/run.jl --phase=graded --mode=smoke
+julia --project=benchmarks benchmarks/kolmogorov_flow/run.jl --mode=smoke
+julia --project=benchmarks benchmarks/lid_driven_cavity/run.jl --mode=smoke
+julia --project=benchmarks benchmarks/open_cavity/run.jl --mode=smoke
+julia --project=benchmarks benchmarks/channel_obstruction/run.jl --mode=smoke
 ```
 
 Every parameter can be overridden as `--name=value` (lists as `--grids=16,32`).
@@ -771,16 +775,16 @@ under `outputs/`. Observed ratios are computed from the measured errors, and
 no rate is assumed. The default runs are small; spatial refinement studies
 and long windows are run only on request.
 
-| Driver | Case | Studies |
+| Benchmark | Case | Studies |
 |:-------|:-----|:--------|
-| `run_homogeneous_expansion.jl` | Material filling the channel, expanding by nutrient-driven growth, with an exact solution from a scalar ODE system | `smoke`, `space`, `time` (against a semi-discrete reference), `stiff` (`θ > 1/2`), `diffusion` (reduced nutrient control) |
-| `run_twisted_expansion.jl` | Manufactured solution: an expansion composed with a smooth, area-preserving twist, with a uniform (`--phase=uniform`) or graded (`--phase=graded`) indicator; the graded case uses the volume source | `smoke`, `time`, `stiff` |
-| `run_kolmogorov_strip.jl` | Kolmogorov-type forcing on the open strip: a pure-fluid precursor (with the complete scheme, or with its fluid-only configuration: `--precursor_model=fluid_only`), a checkpoint, then a continuation with the complete scheme with no solid, an elastic disk or a growing disk | `smoke`, `precursor`, `continue`, `laminar` |
-| `run_lid_driven_cavity.jl` | An elastic disk in a closed lid-driven cavity, without growth. The impulsive lid is the setting of Sugiyama et al. (2011); a smooth lid is used for temporal verification | `smoke`, `run` (`--configuration=impulsive` or `smooth`, `--solid=false` for the fluid), `temporal` (smooth lid) |
-| `run_open_cavity.jl` | An elastic disk growing in a lid-driven cavity with an aperture `3/8 ≤ x ≤ 5/8` in its bottom side, through which the volume produced by growth leaves. The lid is ramped smoothly to a constant speed. A verification configuration, not a calibrated model | `smoke`, `run` (`--configuration=control`, `growing` or `faster`), `temporal` (with the joins of the transport counted) |
-| `run_channel_obstruction.jl` | Two colonies attached to the walls of a channel `[0, 4] × [0, 1]` grow on a resource carried in by a flow driven by the pressure drop between an inlet and an outlet (`Δp = 2.4`, the drop that drives a mean velocity 1 through the empty channel), or by a prescribed parabolic inflow of mean velocity 1 (`--drive=velocity`), with which the pressure drop is whatever the colonies require. Reports the fluid cross-section, its relative reduction, the gap between the colonies, fluxes at sections and brackets of reduction levels; stops when the gap is no longer resolved. Not a calibrated model, and no closing time is predicted | `smoke`, `run` (`--configuration=empty`, `control` or `growing`), `continue` (from a checkpoint) |
+| `homogeneous_expansion` | Material filling the channel, expanding by nutrient-driven growth, with an exact solution from a scalar ODE system | `smoke`, `space`, `time` (against a semi-discrete reference), `stiff` (`θ > 1/2`), `diffusion` (reduced nutrient control) |
+| `twisted_expansion` | Manufactured solution: an expansion composed with a smooth, area-preserving twist, with a uniform (`--phase=uniform`) or graded (`--phase=graded`) indicator; the graded case uses the volume source | `smoke`, `time`, `stiff` |
+| `kolmogorov_flow` | Kolmogorov-type forcing on the open strip: a pure-fluid precursor (with the complete scheme, or with its fluid-only configuration: `--precursor_model=fluid_only`), a checkpoint, then a continuation with the complete scheme with no solid, an elastic disk or a growing disk | `smoke`, `precursor`, `continue`, `laminar` |
+| `lid_driven_cavity` | An elastic disk in a closed lid-driven cavity, without growth. The impulsive lid is the setting of Sugiyama et al. (2011); a smooth lid is used for temporal verification | `smoke`, `run` (`--configuration=impulsive` or `smooth`, `--solid=false` for the fluid), `temporal` (smooth lid) |
+| `open_cavity` | An elastic disk growing in a lid-driven cavity with an aperture `3/8 ≤ x ≤ 5/8` in its bottom side, through which the volume produced by growth leaves. The lid is ramped smoothly to a constant speed. A verification configuration, not a calibrated model | `smoke`, `run` (`--configuration=control`, `growing` or `faster`), `temporal` (with the joins of the transport counted) |
+| `channel_obstruction` | Two colonies attached to the walls of a channel `[0, 4] × [0, 1]` grow on a resource carried in by a flow driven by the pressure drop between an inlet and an outlet (`Δp = 2.4`, the drop that drives a mean velocity 1 through the empty channel), or by a prescribed parabolic inflow of mean velocity 1 (`--drive=velocity`), with which the pressure drop is whatever the colonies require. Reports the fluid cross-section, its relative reduction, the gap between the colonies, fluxes at sections and brackets of reduction levels; stops when the gap is no longer resolved. Not a calibrated model, and no closing time is predicted | `smoke`, `run` (`--configuration=empty`, `control` or `growing`), `continue` (from a checkpoint) |
 
-Shared infrastructure (`src/`): typed parameters with command-line
+Shared utilities (`benchmarks/common/`): typed parameters with command-line
 overrides, Gauss–Legendre cell and face means, initial profiles,
 diagnostics, a step controller, and checkpoints. The controller reaches
 output times exactly and retries rejected steps with halved steps. It also
