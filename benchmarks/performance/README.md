@@ -22,6 +22,11 @@ builder, and write only to the directories they are given.
   configurations compared after every change of the solver (every boundary
   class, constant and variable viscosity, fluid-only, a checkpoint restart and
   runs with step rejections), dumped for one tree and compared between two.
+- `thread_study.sh`: steady cost per step with the BLAS threads and the
+  Julia threads varied independently, and the aggregate throughput of
+  independent single-threaded runs side by side (see below).
+- `experimental/`: studies that are not used by the solver (Krylov
+  solution of the saddle systems).
 - `CAMPAIGN_LOG.md`: measurements, decisions and remaining work.
 - `results/`: raw measurements (CSV).
 
@@ -55,3 +60,28 @@ Cases: `homogeneous_expansion`, `twisted_uniform`, `twisted_graded`,
 `lid_driven_cavity`, `open_cavity`, `channel_pressure`, `channel_velocity`,
 `kolmogorov_coupled`, `kolmogorov_fluid_only`. The grid option `N` is `Ny`
 for the channel cases.
+
+## Thread study on a multi-core machine
+
+`thread_study.sh` runs `profile_step.jl` one process at a time with explicit
+thread settings and writes `single.csv` (one Julia thread, one BLAS thread),
+`blas.csv`, `julia.csv` and `throughput.csv` to the output directory, which
+may lie outside the repository:
+
+    julia --project=benchmarks -e 'using Pkg; Pkg.instantiate()'
+    benchmarks/performance/thread_study.sh --output=/path/to/thread_study \
+        --grids="64 128 256" --threads="1 2 4 8 16" --steps=10
+
+- BLAS threads speed up only the factorizations with large dense fronts (the
+  closed cavity) and change the rounding (class 2 in `CAMPAIGN_LOG.md`).
+- Julia threads speed up the manufactured data of the twisted expansion
+  without changing any result; the solver itself has no threaded loops.
+- For many independent runs (parameter or resolution sweeps), compare the
+  throughput rows with the single-process speedups: single-threaded runs side
+  by side are usually the most efficient use of the cores.
+
+Before every run the script checks the available memory
+(`--min_available_gib`, default 8). Before k simultaneous runs it requires k
+times the peak memory measured in the single run of the same case and grid.
+A launcher prefix (for example a NUMA binding) can be given in the
+environment variable `LAUNCHER`.
