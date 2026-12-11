@@ -22,6 +22,14 @@ builder, and write only to the directories they are given.
   configurations compared after every change of the solver (every boundary
   class, constant and variable viscosity, fluid-only, a checkpoint restart and
   runs with step rejections), dumped for one tree and compared between two.
+- `step_repetition.jl`: along a run with the case's own controller, the
+  repetition of the time step (bitwise), the limit of each candidate step
+  (Courant number, elastic wave speed, `dt_max`) and the factorizations,
+  reuses and viscous assemblies of each step.
+- `closed_solver_check.jl`: the pinned closed-domain solve against the
+  bordered one on driver runs of the lid-driven cavity: series and snapshot
+  differences, and residuals of the saddle systems at the stored states.
+- `closed_domain_solver.md`: derivation of the pinned closed-domain solve.
 - `thread_study.sh`: steady cost per step with the BLAS threads and the
   Julia threads varied independently, and the aggregate throughput of
   independent single-threaded runs side by side (see below).
@@ -33,7 +41,9 @@ builder, and write only to the directories they are given.
 Every script takes `--name=value` options. Julia threads are set with
 `julia -t n`, BLAS threads with `--blas_threads` (default 1); nothing selects
 the number of available processors automatically. Unknown options override
-case parameters.
+case parameters, the solver options included (`--closed_saddle_solver=pinned`,
+`--factorization_reuse=none`, `--equal_viscosity=constant`; see the parent
+README).
 
     julia -t 1 --project=benchmarks benchmarks/performance/profile_step.jl \
         --case=homogeneous_expansion --N=64 --steps=10 --profile_steps=10 \
@@ -58,7 +68,8 @@ case parameters.
 
 Cases: `homogeneous_expansion`, `twisted_uniform`, `twisted_graded`,
 `lid_driven_cavity`, `open_cavity`, `channel_pressure`, `channel_velocity`,
-`kolmogorov_coupled`, `kolmogorov_fluid_only`. The grid option `N` is `Ny`
+`kolmogorov_coupled`, `kolmogorov_fluid_only`, `kolmogorov_growing` (the
+growth continuation; its build runs the precursor). The grid option `N` is `Ny`
 for the channel cases.
 
 ## Thread study on a multi-core machine
