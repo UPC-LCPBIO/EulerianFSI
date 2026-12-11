@@ -320,3 +320,62 @@ end
     @test GB.solver_options(K.precursor_parameters(k))["factorization_reuse"] == "numeric"
     @test GB.solver_options(K.precursor_parameters(k))["equal_viscosity"] == "constant"
 end
+
+@testset "Checkpoint continuation: mathematical compatibility and bitwise reproduction" begin
+    L = LidDrivenCavityBenchmark
+    p = L.lid_driven_cavity_parameters()
+    p["N"] = 8
+    sim, _ = L.build_lid_driven_cavity(p)
+    mktempdir() do dir
+        index = GB.save_checkpoint(joinpath(dir, "checkpoint"), sim)
+        meta = GB.read_field_snapshot(index)[2]
+        same = GB.checkpoint_continuation(meta, sim)
+        @test startswith(same["mathematical"], "compatible")
+        # Same options and threads: only the code state of the tree may leave
+        # the reproduction "not established" (uncommitted changes).
+        @test same["bitwise"] in ("expected", "not established")
+        @test !any(occursin("solver", d) || occursin("threads", d) for d in same["differences"])
+        @test GB.checkpoint_continuation(index, sim) == same
+        # A solver option that changes the rounding.
+        q = deepcopy(p)
+        q["closed_saddle_solver"] = :pinned
+        pinned, _ = L.build_lid_driven_cavity(q)
+        c = GB.checkpoint_continuation(meta, pinned)
+        @test c["bitwise"] == "not expected" && startswith(c["mathematical"], "compatible")
+        @test any(startswith(d, "closed_saddle_solver: bordered -> pinned") for d in c["differences"])
+        # Another reuse mode: listed, without effect on the verdict.
+        q = deepcopy(p)
+        q["factorization_reuse"] = :none
+        none, _ = L.build_lid_driven_cavity(q)
+        c = GB.checkpoint_continuation(meta, none)
+        @test c["bitwise"] == same["bitwise"]
+        @test any(startswith(d, "factorization_reuse: full -> none") for d in c["differences"])
+        # Other BLAS threads in the run that wrote the checkpoint.
+        other_threads = deepcopy(meta)
+        other_threads["provenance"]["blas_threads"] = meta["provenance"]["blas_threads"] + 1
+        c = GB.checkpoint_continuation(other_threads, sim)
+        @test c["bitwise"] == "not expected" && any(startswith(d, "blas_threads:") for d in c["differences"])
+        # A checkpoint of an earlier version, without solver options or thread
+        # counts: still mathematically compatible, reproduction not established.
+        old = deepcopy(meta)
+        delete!(old, "solver_options")
+        delete!(old["provenance"], "julia_threads")
+        c = GB.checkpoint_continuation(old, sim)
+        @test c["bitwise"] == "not established" && startswith(c["mathematical"], "compatible")
+        @test any(occursin("solver options: not recorded", d) for d in c["differences"])
+        @test any(occursin("julia_threads: not recorded", d) for d in c["differences"])
+        @test GB.checkpoint_continuation(meta, sim; parameters_checked=false)["mathematical"] ==
+              "same case and grid; parameters not compared (check_parameters = false)"
+        # The continuation is reported by the loader and does not change the restore.
+        restored, _ = L.build_lid_driven_cavity(q)
+        output = mktemp() do path, io
+            redirect_stdout(io) do
+                GB.load_checkpoint!(restored, index)
+            end
+            flush(io)
+            read(path, String)
+        end
+        @test occursin("Checkpoint continuation", output) || same["bitwise"] == "expected"
+        @test restored.state.U == sim.state.U && restored.controller.t == sim.controller.t
+    end
+end

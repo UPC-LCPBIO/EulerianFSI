@@ -512,7 +512,8 @@ function run_control(p, checkpoint, directory)
                 record.velocity_max, record.constraint_linf)
     end
     write_run_manifest(joinpath(subdirectory, "manifest.toml"), p; extra=Dict("insertion" => insertion,
-                       "checkpoint" => relpath(checkpoint, repository_root())))
+                       "checkpoint" => relpath(checkpoint, repository_root()),
+                       "continuation" => checkpoint_continuation(checkpoint, sim)))
     table = CSVTable(joinpath(subdirectory, "series.csv"), KOLMOGOROV_SERIES_COLUMNS)
     write_row!(table, kolmogorov_series_row(sim, p, nothing))
     elapsed = @elapsed status, message = run_segment!(sim, p, t_s + p["continuation_T"], table;

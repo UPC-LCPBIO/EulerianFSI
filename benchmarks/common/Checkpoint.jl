@@ -1,6 +1,6 @@
 # Exact checkpoints of predictor-corrector runs.
 
-export save_checkpoint, load_checkpoint!
+export save_checkpoint, load_checkpoint!, checkpoint_continuation
 
 const _STATE_FIELDS = (:U, :V, :phi, :resource, :sigma_xx, :sigma_yy, :sigma_xy)
 const _CACHE_FIELDS = (:psi_p, :psi_q, :sigma_xx, :sigma_yy, :sigma_xy, :phi, :resource)
@@ -56,16 +56,94 @@ function save_checkpoint(directory::AbstractString, sim::Simulation; label::Abst
     return write_field_snapshot(directory, label, fields; metadata=metadata)
 end
 
+# Solver options whose change changes the rounding of the solution (class 2).
+# The modes of `factorization_reuse` give bitwise-equal results.
+const _ROUNDING_SOLVER_OPTIONS = ("closed_saddle_solver", "equal_viscosity")
+
 """
-    load_checkpoint!(sim, index_path; check_parameters=true) -> sim
+    checkpoint_continuation(checkpoint, sim; parameters_checked=true) -> Dict
+
+How a continuation of `sim` from `checkpoint` (an index path or its
+metadata) relates to the run that wrote it. Two separate statements:
+
+- `mathematical`: the continuation solves the same discrete problem (same
+  case, grid and parameter hash, as `load_checkpoint!` verifies; with
+  `parameters_checked = false` the parameters were not compared).
+- `bitwise`: whether the continuation can reproduce the uninterrupted run bit
+  for bit:
+  - `"not expected"`: a solver option that changes the rounding
+    (`closed_saddle_solver`, `equal_viscosity`) or the number of BLAS
+    threads differs;
+  - `"not established"`: the code, the Julia version, the environments, the
+    number of Julia threads or an uncommitted change differs, or the
+    checkpoint does not record an item;
+  - `"expected"`: none of these.
+
+`differences` lists every difference found, including those without effect
+on the results (another `factorization_reuse`). The checkpoint is not
+modified and the simulation is not changed.
+"""
+function checkpoint_continuation(meta::AbstractDict, sim::Simulation; parameters_checked::Bool=true)
+    rounding, environment, unknown, notes = String[], String[], String[], String[]
+    stored_options = get(meta, "solver_options", nothing)
+    options = solver_options(sim.parameters)
+    if stored_options === nothing
+        push!(unknown, "solver options: not recorded in the checkpoint")
+    else
+        for name in SOLVER_OPTION_NAMES
+            stored = get(stored_options, name, nothing)
+            if stored === nothing
+                push!(unknown, "$name: not recorded in the checkpoint")
+            elseif stored != options[name]
+                name in _ROUNDING_SOLVER_OPTIONS ?
+                    push!(rounding, "$name: $stored -> $(options[name]) (agrees up to rounding, not bitwise)") :
+                    push!(notes, "$name: $stored -> $(options[name]) (bitwise-equal results)")
+            end
+        end
+    end
+    stored = get(meta, "provenance", Dict{String,Any}())
+    current = provenance_record()
+    for key in ("blas_threads", "julia_threads", "julia_version", "git_commit")
+        value = get(stored, key, nothing)
+        if value === nothing
+            push!(unknown, "$key: not recorded in the checkpoint")
+        elseif value != current[key]
+            push!(key == "blas_threads" ? rounding : environment, "$key: $value -> $(current[key])")
+        end
+    end
+    for (name, value) in (("checkpoint", get(stored, "git_dirty", "unavailable")), ("continuation", current["git_dirty"]))
+        value === false || push!(environment, "uncommitted changes or unknown state in the tree of the $name ($value)")
+    end
+    stored_sha = get(stored, "sha256", Dict{String,Any}())
+    for (key, value) in current["sha256"]
+        get(stored_sha, key, nothing) == value || push!(environment, "$key differs or is not recorded")
+    end
+    bitwise = !isempty(rounding) ? "not expected" :
+              isempty(environment) && isempty(unknown) ? "expected" : "not established"
+    mathematical = parameters_checked ? "compatible: same case, grid and parameter hash" :
+                   "same case and grid; parameters not compared (check_parameters = false)"
+    return Dict{String,Any}("mathematical" => mathematical, "bitwise" => bitwise,
+                            "differences" => vcat(rounding, environment, unknown, notes))
+end
+
+checkpoint_continuation(index_path::AbstractString, sim::Simulation; parameters_checked::Bool=true) =
+    checkpoint_continuation(read_field_snapshot(index_path)[2], sim; parameters_checked=parameters_checked)
+
+"""
+    load_checkpoint!(sim, index_path; check_parameters=true, report=true) -> sim
 
 Restore a checkpoint written by `save_checkpoint` into `sim`, which must have
 been built for the same case and grid (normally with the same parameters).
 Checksums, the case, the grid and, unless `check_parameters=false`, the
 parameter hash are verified; the cache is validated by
 `restore_predictor_corrector_cache!`. Nothing is modified if a check fails.
+Checkpoints of every earlier version are read. With `report = true`, a
+continuation that is not expected to reproduce the uninterrupted run bit for
+bit (other solver options, threads, code or environment; see
+[`checkpoint_continuation`](@ref)) is reported on the standard output.
 """
-function load_checkpoint!(sim::Simulation, index_path::AbstractString; check_parameters::Bool=true)
+function load_checkpoint!(sim::Simulation, index_path::AbstractString; check_parameters::Bool=true,
+                          report::Bool=true)
     fields, meta = read_field_snapshot(index_path)
     meta["format"] == CHECKPOINT_FORMAT || throw(ArgumentError("Unsupported checkpoint format $(meta["format"])."))
     meta["case"] == sim.parameters.case || throw(ArgumentError(
@@ -103,6 +181,14 @@ function load_checkpoint!(sim::Simulation, index_path::AbstractString; check_par
     empty!(sim.ledger)
     for (k, v) in meta["ledger"]
         sim.ledger[k] = float_from_bits(v)
+    end
+    if report
+        continuation = checkpoint_continuation(meta, sim; parameters_checked=check_parameters)
+        if continuation["bitwise"] != "expected"
+            println("Checkpoint continuation: ", continuation["mathematical"], "; bitwise reproduction ",
+                    continuation["bitwise"], ".")
+            foreach(d -> println("  ", d), continuation["differences"])
+        end
     end
     return sim
 end

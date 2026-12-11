@@ -301,11 +301,26 @@ exact bit patterns.
 
 A checkpoint (`save_checkpoint`) stores the state, the scheme's cache (the
 log tensor), the controller and the ledgers exactly, as a snapshot whose
-index also records the case, the grid and the parameter hash. A continued
-run is bitwise identical to an uninterrupted one. `load_checkpoint!` checks
-the checksums, the case, the grid and the parameter hash, and refuses a
-checkpoint written for other parameters unless it is called with
-`check_parameters=false`.
+index also records the case, the grid, the parameter hash, the solver
+options and the provenance (code, Julia version, thread counts,
+environments). `load_checkpoint!` checks the checksums, the case, the grid
+and the parameter hash, and refuses a checkpoint written for other
+parameters unless it is called with `check_parameters=false`.
+
+Mathematical compatibility (the same discrete problem: case, grid and
+parameter hash) is not bitwise continuation. A continued run is bitwise
+identical to an uninterrupted one when it runs with the same solver options,
+thread counts, code and environments. `checkpoint_continuation(checkpoint,
+sim)` compares them and returns both statements: the bitwise reproduction is
+"not expected" when a solver option that changes the rounding
+(`closed_saddle_solver`, `equal_viscosity`) or the number of BLAS threads
+differs, "not established" when the code, the Julia version, the Julia
+threads or the environments differ, or the checkpoint (an older one) does
+not record them, and "expected" otherwise. `load_checkpoint!` prints the
+differences unless the reproduction is expected, and the `continue` modes of
+`kolmogorov_flow` and `channel_obstruction` record the comparison in the
+manifest (`continuation`). Checkpoints written before solver options were
+recorded load as before.
 
 - `kolmogorov_flow`: the precursor writes `checkpoint/precursor.toml`;
   `--mode=continue --checkpoint=<path>` starts a control from it. Only the

@@ -750,6 +750,8 @@ function run_configuration(p, directory; checkpoint="")
                                "initial_symmetry_defect" => init.symmetry_defect,
                                "quadrature_error" => init.quadrature_error, "inlet_sign_changes" => reversals,
                                "continued_from" => checkpoint)
+    # How the continuation relates to the run that wrote the checkpoint.
+    restarted && (summary["continuation"] = checkpoint_continuation(input_path(checkpoint), sim))
     for (k, v) in totals
         summary[k] = v
     end
