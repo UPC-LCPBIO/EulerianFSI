@@ -12,6 +12,7 @@
 #   warmup_N      grid of the compilation warm-up (default 16; 0 skips it)
 #   profile_steps further steps under the sampling profiler (default 0)
 #   blas_threads  BLAS threads (default 1); Julia threads are set with `julia -t`
+#   closed_saddle_solver  bordered or pinned (default: that of the case)
 #   tree          source tree whose benchmarks are run (default: this repository)
 #   label         free label stored with the row (default "")
 #   results       CSV file the row is appended to (default: none)
@@ -27,7 +28,7 @@ using .PerformanceHarness
 using Statistics
 using Printf
 
-const HARNESS_OPTIONS = ("case", "N", "steps", "total_steps", "warmup_N", "profile_steps", "blas_threads",
+const HARNESS_OPTIONS = ("closed_saddle_solver", "case", "N", "steps", "total_steps", "warmup_N", "profile_steps", "blas_threads",
                          "tree", "label", "results")
 
 function main(args)
@@ -42,9 +43,12 @@ function main(args)
     julia_threads, blas_threads = configure_threads!(options)
 
     memory_start = process_memory()
-    warmup_seconds = warmup_N > 0 ? warm_up!(case, warmup_N; total_steps=total_steps, overrides=overrides) : NaN
+    scheme = scheme_options(options)
+    warmup_seconds = warmup_N > 0 ? warm_up!(case, warmup_N; total_steps=total_steps, overrides=overrides,
+                                             scheme_options=scheme) : NaN
 
-    build_seconds = @elapsed (sim, T_end) = build_case(case, N; total_steps=total_steps, overrides=overrides)
+    build_seconds = @elapsed (sim, T_end) = build_case(case, N; total_steps=total_steps, overrides=overrides,
+                                                       scheme_options=scheme)
     memory_built = process_memory()
     run = run_steps!(sim, T_end, steps)
     memory_run = process_memory()
@@ -79,6 +83,7 @@ function main(args)
         bytes_per_step=run.bytes / taken, gc_fraction=run.gc_seconds / run.seconds,
         rss_start_mib=memory_start.rss_mib, rss_built_mib=memory_built.rss_mib,
         rss_end_mib=memory_run.rss_mib, peak_rss_mib=memory_run.peak_rss_mib,
+        closed_saddle_solver=string(get(options, "closed_saddle_solver", "")),
         factorizations_per_step=cache === nothing ? NaN : cache.factorizations / total_steps_run,
         reuses_per_step=cache === nothing ? NaN : cache.reuses / total_steps_run,
         symbolic_reuses_per_step=cache === nothing ? NaN : cache.symbolic_reuses / total_steps_run,

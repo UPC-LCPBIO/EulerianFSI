@@ -403,3 +403,173 @@ step.
 
 The solver part stays serial. At `-t 4` the manufactured share drops, by
 estimate from the serial profile, from about 65% to about 30% of the step.
+
+## BLAS threads (laptop)
+
+**Equivalence.** With 4 BLAS threads the trajectories are **not** bitwise
+identical to 1 BLAS thread:
+
+| configuration | max relative difference in U and the pressure |
+|---|---|
+| lid_driven_cavity N=64, 8 steps | about 3e-15 |
+| lid_driven_cavity N=32, 30 steps | about 1e-14 |
+| channel_pressure N=32, 8 steps | about 3e-12 |
+
+The dense kernels of UMFPACK reorder their sums with the number of threads,
+so BLAS threads above one are class (2). For bitwise reproducibility across
+machines and runs, use one BLAS thread. The growth drivers do not set the
+BLAS threads: the BLAS library default applies unless the launcher sets it
+(`OPENBLAS_NUM_THREADS`).
+
+**Speed.** `results/blas_threads_steps.csv`, median seconds per step.
+
+| case | BLAS 1 | BLAS 2 | BLAS 4 |
+|---|---|---|---|
+| lid_driven_cavity N=64 | 0.430 | 0.336 | 0.281 |
+| channel_pressure N=32 | 0.108 | 0.112 | 0.110 |
+| homogeneous_expansion N=128 | 0.114 | 0.113 | 0.112 |
+
+Only the closed cavity, whose bordered factorization has large dense fronts,
+gains: 1.5× with 4 threads.
+
+## P5 — scalable linear algebra (experimental)
+
+### Krylov solution of the saddle systems
+
+Script: `experimental/saddle_iterative.jl`. Results:
+`results/p5_saddle_iterative.csv`. Nothing here is used by the solver.
+
+**Symmetric form.**
+- With `q = -γ W p` the momentum row times `M` gives `[K D'; D 0]`, where
+  `K = M - b M L`.
+- Checked on every case: `M H + D'W = 0` and `K = K'` both hold **exactly**
+  (defect 0.0). `M L` is symmetric in floating point.
+- On the closed cavity the system is singular, with null vector `(0, W 1)`
+  and compatible data. The gauge `Σ q = 0` is imposed after the solve.
+
+**Preconditioner.**
+- Block diagonal: one Ruge–Stüben AMG V-cycle (symmetric Gauss–Seidel) for
+  `K`, plus a Schur approximation.
+- The block preconditioner is symmetric to 1e-14 and positive on random
+  vectors, so MINRES is admissible. MINRES is written in the script
+  (Elman–Silvester–Wathen), because `IterativeSolvers.minres` has no
+  preconditioner. GMRES with the same preconditioner was checked on one case.
+- **Schur approximation.**
+  - `simple`, `D diag(K)⁻¹ D'`: the iterations grow with N (homogeneous
+    expansion 102 → 221 → 462 at tolerance 1e-12, N = 64 → 256).
+  - Diagnosis: with exact `K` and exact `D diag(K)⁻¹ D'` the iterations do
+    not fall, so the approximation itself is the limit, not the AMG cycle.
+  - `cc`, Cahouet–Chabard: `AMG(D M⁻¹ D')⁻¹ + b diag(ν_K W_K)`. The weight
+    `ν_K W_K` was chosen against `ν_K / W_K`, which needs over 380
+    iterations.
+
+**MINRES with Cahouet–Chabard, tolerance 1e-12** (preconditioned residual).
+Times exclude a warm-up study; "direct" is one fresh UMFPACK factorization
+and solve of the solver's own matrix.
+
+| case | N | iterations | MINRES s | AMG setup s | direct s | divergence defect (direct) | LU nnz | AMG nnz |
+|---|---|---|---|---|---|---|---|---|
+| open_cavity | 64 | 36 | 0.039 | 0.041 | 0.060 | 8.0e-13 (7.1e-14) | 1.0e6 | 2.5e5 |
+| open_cavity | 128 | 43 | 0.297 | 0.106 | 0.307 | 1.9e-12 (1.5e-13) | 6.2e6 | 8.9e5 |
+| open_cavity | 256 | 52 | 0.964 | 0.183 | 1.464 | 2.1e-12 (3.5e-13) | 3.6e7 | 3.7e6 |
+| lid_driven_cavity | 64 | 28 | 0.072 | 0.007 | 0.228 | 1.9e-13 (1.6e-15) | 1.3e6 | 2.2e5 |
+| lid_driven_cavity | 128 | 28 | 0.134 | 0.028 | 4.393 | 8.3e-13 (2.4e-15) | 7.3e6 | 1.0e6 |
+| lid_driven_cavity | 256 | 31 | 0.560 | 0.150 | 94.49 | 9.7e-13 (4.6e-15) | 4.2e7 | 4.1e6 |
+| channel_pressure | 64 | 29 | 0.230 | 0.026 | 0.337 | 4.5e-12 (1.7e-12) | 5.6e6 | 1.0e6 |
+| homogeneous_expansion | 128 | 58 | 0.244 | 0.025 | 0.294 | 1.5e-12 (3.6e-12) | 7.4e6 | 9.2e5 |
+| homogeneous_expansion | 256 | 107 | 1.776 | 0.215 | 1.855 | 1.8e-13 (5.1e-12) | 4.0e7 | 3.7e6 |
+
+The divergence defect is `max |D u - g|` divided by `max (|D| |u|)`. The
+momentum residual is 1e-13 to 2e-12 in the same scaling.
+
+**Assessment.**
+- The iterative solution is class (3). Its divergence and momentum defects
+  are set by the tolerance: about 1e-12 relative at tolerance 1e-12, against
+  1e-15 to 1e-13 for the direct solution on the cavities.
+- The scheme checks the constraint at the next step to 5e-8 + 1e-8 max|G|,
+  and the phase transport uses the realized divergence. Using the iterative
+  solution would need an analysis of the conservation and boundedness
+  statements with an inexact constraint.
+- For open domains the direct solver with reuse remains competitive up to
+  N = 256 on the laptop.
+- The memory of the AMG hierarchies is about 10× smaller than the LU
+  factors, which matters beyond N = 256.
+- The decisive gain is on the closed cavity: the bordered factorization
+  grows about 20× per refinement. This led to the pinned closed-domain
+  solver below, which keeps the direct method.
+- Not adopted in `src/`. A production use would need, at least: a stopping
+  criterion on the true scaled residuals, an exact final projection for the
+  constraint, and the full validation of P7.
+
+### Closed domains: pinned pressure (opt-in, class 2)
+
+**Why the bordered factorization is slow.**
+- The bordered matrix of a domain without pressure faces has one dense row
+  (the gauge `1'W p`) and one dense column (the multiplier in every
+  divergence row).
+- UMFPACK detects them, but its largest front grows to 752×936 at N=64,
+  against 226×324 for the open cavity.
+- The factorization time grows about 20× per refinement:
+  0.04 / 0.23 / 4.4 / 94 s at N = 32 / 64 / 128 / 256.
+- Scaling the border row or column by 1e-6 to 1e3 changes neither the fill
+  nor the time (`results` not kept; tested on N = 64 and 128).
+
+**The pinned solve.**
+- The unbordered matrix gets the value `v = max |D|` added at the pressure
+  of one cell `k` (the first of largest volume):
+  `A_r = A_s + v e_k e_k'`. It is nonsingular, because the null vector
+  `(0, 1)` and the left null vector `(0, W 1)` are nonzero at that pressure.
+- The bordered solution is recovered exactly in exact arithmetic:
+  `x = a - μ A_r⁻¹ e + s A_r⁻¹ (v e_k)`, with `(μ, s)` from the two scalar
+  conditions `f'x = 0` and `x_k = s`.
+- One step of iterative refinement with the residual of the bordered system
+  follows. It is always exactly one, so no tolerance enters.
+
+**Accuracy** (one bordered system, step 1 predictor; scratch measurement).
+
+| | divergence defect, relative | difference from bordered |
+|---|---|---|
+| pinned only, no bordering | 1e-13 to 5e-13 | 1e-12 to 4e-12 |
+| with bordering and refinement, N=64 | 5e-17 (bordered: 1.3e-15) | 2.7e-15 |
+| with bordering and refinement, N=128 | 6e-17 (bordered: 4.1e-15) | 1.9e-14 |
+
+The pinned matrix alone is poorly conditioned along the gauge direction; the
+bordering removes that.
+
+**Option.** `StructurePreservingPredictorCorrector(closed_saddle_solver =
+:pinned)`. The default is `:bordered`, which stays bitwise identical to
+`282b480`. The option is used by both saddle solves of the step and by the
+initial projection. The diagnostic pressure keeps its bordered, static,
+cached factorization.
+
+**Equivalence: class (2).** `results/closed_solver_ab.csv`, against
+`282b480`.
+
+| configuration | U | V | φ | pressure | resource |
+|---|---|---|---|---|---|
+| lid32 | 9.2e-15 | 1.5e-14 | 6.7e-16 | 3.4e-15 | 1.4e-15 |
+| lid32_lambda10 | 1.0e-14 | 1.9e-14 | 3.3e-16 | 4.7e-15 | 1.4e-15 |
+| lid32_restart | 9.2e-15 | 1.5e-14 | 6.7e-16 | 3.4e-15 | 1.4e-15 |
+| lid32_rejections | 3.3e-14 | 8.6e-14 | 2.2e-16 | 2.5e-15 | 1.4e-15 |
+| lid16_fluid | 1.2e-14 | 1.8e-14 | bitwise | 1.6e-15 | 1.7e-15 |
+
+Values are the largest relative differences over 20–30 steps. Final times
+are bitwise equal, and the steps and rejections are the same (24 in
+lid32_rejections).
+
+The tests compare the pinned and bordered solutions:
+- velocity and pressure to 1e-11;
+- divergence defect at most 1e-13 of its scale;
+- the multiplier;
+- refusal of incompatible data;
+- trajectories to 1e-10;
+- bitwise equality of the pinned trajectories with and without reuse.
+
+**Measurements.** `results/closed_solver_steps.csv`, lid_driven_cavity,
+laptop, 1 thread, seconds per step.
+
+| N | bordered | pinned | speedup | MiB allocated per step (bordered / pinned) | peak RSS MiB |
+|---|---|---|---|---|---|
+| 32 | 0.047 | 0.025 | 1.9 | 76 / 32 | 1024 / 1054 |
+| 64 | 0.433 | 0.126 | 3.4 | 713 / 143 | 1202 / 1185 |
+| 128 | 8.81 | 0.736 | 12.0 | 9080 / 627 | 2092 / 1588 |

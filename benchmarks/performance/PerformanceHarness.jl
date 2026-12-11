@@ -15,7 +15,7 @@ using Printf
 using Profile
 using SparseArrays
 
-export solver_package, parse_options, harness_tree, load_benchmarks!, case_names, build_case, run_steps!, warm_up!,
+export solver_package, with_scheme_options!, scheme_options, parse_options, harness_tree, load_benchmarks!, case_names, build_case, run_steps!, warm_up!,
        configure_threads!, provenance_row, process_memory, categorized_profile, PROFILE_CATEGORIES,
        dump_state, compare_dumps, write_csv_row, option
 
@@ -52,6 +52,12 @@ option(options, name, default::Bool) = parse(Bool, get(options, name, string(def
 
 """Root of the source tree whose benchmarks are loaded (`--tree`, default: this repository)."""
 harness_tree(options) = abspath(get(options, "tree", joinpath(@__DIR__, "..", "..")))
+
+"""The scheme keywords given as harness options (`--closed_saddle_solver=pinned`)."""
+function scheme_options(options)
+    solver = get(options, "closed_saddle_solver", "")
+    return isempty(string(solver)) ? (;) : (closed_saddle_solver=Symbol(solver),)
+end
 
 """
     configure_threads!(options) -> (julia_threads, blas_threads)
@@ -115,7 +121,44 @@ function _apply!(p, overrides)
     return p
 end
 
-function build_case(case::AbstractString, N::Integer; total_steps::Integer=1024, overrides=String[])
+"""
+    build_case(case, N; total_steps=1024, overrides=String[], scheme_options=(;)) -> (sim, T_end)
+
+A fresh simulation of `case` on grid `N`. `scheme_options` (keywords of
+`StructurePreservingPredictorCorrector`, for example
+`closed_saddle_solver = :pinned`) replace those of the case's scheme after the
+case is built: the initial projection of the case is done with its own
+scheme.
+"""
+function build_case(case::AbstractString, N::Integer; total_steps::Integer=1024, overrides=String[],
+                    scheme_options=(;))
+    sim, T_end = _build_case(case, N; total_steps=total_steps, overrides=overrides)
+    isempty(scheme_options) || with_scheme_options!(sim; scheme_options...)
+    return sim, T_end
+end
+
+"""Replace keywords of the scheme of `sim` (the context is rebuilt; nothing else changes)."""
+function with_scheme_options!(sim; kwargs...)
+    E = solver_package()
+    c = sim.context
+    n = c.numerics
+    s = n.scheme
+    current = (boundary=s.boundary, cfl_max=s.cfl_max, max_rejections=s.max_rejections, fluid_only=s.fluid_only)
+    for name in (:factorization_reuse, :closed_saddle_solver)
+        hasproperty(s, name) && (current = merge(current, NamedTuple{(name,)}((getproperty(s, name),))))
+    end
+    scheme = E.TimeIntegrationIMEX.StructurePreservingPredictorCorrector(; merge(current, values(kwargs))...)
+    numerics = E.TimeIntegrationIMEX.IMEXNumerics(; scheme=scheme, linear_solvers=n.linear_solvers,
+        structure_extension=n.structure_extension, projection_reltol=n.projection_reltol,
+        projection_maxiter=n.projection_maxiter, projection_restart=n.projection_restart,
+        stage1_constraint_atol=n.stage1_constraint_atol, stage1_constraint_rtol=n.stage1_constraint_rtol,
+        check_stage1_constraint=n.check_stage1_constraint)
+    sim.context = E.TimeIntegrationIMEX.IMEXContext(c.metrics, c.bcs, c.models, numerics, c.projection_system,
+                                                    c.velocity_gradients, c.scheme_operators)
+    return sim
+end
+
+function _build_case(case::AbstractString, N::Integer; total_steps::Integer=1024, overrides=String[])
     if case == "homogeneous_expansion"
         B = _bm(:HomogeneousExpansionBenchmark)
         p = _apply!(B.homogeneous_expansion_parameters(), overrides)
@@ -203,9 +246,10 @@ function run_steps!(sim, T_end::Real, steps::Integer; on_step=(s, r, dt) -> noth
 end
 
 """Compile the code paths of `case` on a small grid (two accepted steps)."""
-function warm_up!(case, N_warm; total_steps=1024, overrides=String[])
+function warm_up!(case, N_warm; total_steps=1024, overrides=String[], scheme_options=(;))
     t = @elapsed begin
-        sim, T_end = build_case(case, N_warm; total_steps=total_steps, overrides=overrides)
+        sim, T_end = build_case(case, N_warm; total_steps=total_steps, overrides=overrides,
+                                scheme_options=scheme_options)
         run_steps!(sim, T_end, 2)
     end
     return t
