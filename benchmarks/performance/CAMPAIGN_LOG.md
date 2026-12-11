@@ -946,3 +946,19 @@ tolerance.
 
 The harness now advances the precursor in the driver's segments. No
 tolerance was changed. Precursors at N ≥ 128 run close to the check.
+
+### Validation at 82e0eaf (last numerical change: ea527a2)
+
+| check | result |
+|---|---|
+| root suite, Julia 1.13.2, `-t 1` | 9470 passed, 0 failed or errored |
+| benchmark suite, Julia 1.13.2, `-t 1` | 2747 passed, 0 failed or errored |
+| root suite, Julia 1.12.7, `-t 1` | 9470 passed, 0 failed or errored |
+| benchmark suite, Julia 1.12.7, `-t 1` | 2747 passed, 0 failed or errored |
+| A/B matrix against 282b480 (default options) | 16/16 configurations bitwise identical |
+| physical smoke studies against the archived tree (8 BLAS threads) | identical, except wall time: every CSV of lid_driven_cavity, open_cavity, channel_obstruction (both drives) and kolmogorov_flow (precursor and three controls) |
+| homogeneous_expansion `time` (64–1024 steps) and `stiff` against the stored production results | `errors.csv` identical except `wall_seconds` |
+
+The benchmark suite on Julia 1.12.7 ran in a local clone of the repository
+with its benchmark environment instantiated by 1.12.7. The repository's
+manifests are unchanged by every run.
