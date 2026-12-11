@@ -354,3 +354,52 @@ replaced.
 - manufactured data 65%;
 - GC 13%;
 - resource LU 9%.
+
+## P4 — manufactured data of the twisted expansion (benchmark side)
+
+### Cost per new stage time, N=64, one thread
+
+| item | cost |
+|---|---|
+| body force | 0.072 s (8.6 µs per MAC point) |
+| one `twist_force` call | 7.0 µs, 7.1 KB allocated (nested ForwardDiff on `Vector`s) |
+| one `twist_fields` call | 2.4 µs |
+| nutrient-source cell means (4 sub-cells × 4² points per cell) | 0.023 s |
+| inflow closures on Γ (top row) | 0.001 s per sample, negligible |
+
+The Gauss–Legendre memoization (P1) removed the eigen-solve of every sub-cell
+average.
+
+### Change
+
+**Threaded sampling.** The body-force samples and the nutrient-source cell
+means are computed on the Julia threads of the session. Every point or cell
+is evaluated as in the serial loop and written to its own entry, so the
+samples do not depend on the number of threads. The exact solution has no
+shared mutable state. With `julia -t 1` nothing changes.
+
+### Equivalence
+
+**Class (1).** `twisted_graded16`, `twisted_uniform16` and
+`twisted_graded32` (6 steps) agree bitwise with `282b480` at `-t 1` and at
+`-t 4`. A test checks that threaded and serial cell means are equal bitwise.
+
+### Rejected
+
+Rewriting the forcing with static arrays to remove its allocations. StaticArrays
+uses `muladd` in small matrix products, which can contract to fused
+multiply-adds on dual numbers and change the rounding of the forcing. A
+bitwise reproduction could not be guaranteed, so it was not done.
+
+### Measurements
+
+`results/p4_steps.csv`: twisted_graded, 1 BLAS thread, laptop. Seconds per
+step.
+
+| N | -t 1 | -t 2 | -t 4 | P0 (-t 1) | P0 / (-t 4) |
+|---|---|---|---|---|---|
+| 64 | 0.116 | 0.079 | 0.059 | 0.272 | 4.6 |
+| 128 | 0.460 | 0.316 | 0.240 | 1.345 | 5.6 |
+
+The solver part stays serial. At `-t 4` the manufactured share drops, by
+estimate from the serial profile, from about 65% to about 30% of the step.
