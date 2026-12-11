@@ -28,7 +28,10 @@ at the time requested by the scheme (the stage times `t^n` and `t^{n+1}`).
 This is the pointwise sampling of a prescribed load used by the scheme for
 every body force. The samples of the last `capacity` times and grids are
 cached, since consecutive steps share a stage time; `evaluations` counts the
-grid evaluations actually performed.
+grid evaluations actually performed. The points are sampled on the Julia
+threads of the session (`julia -t n`); `force` must therefore be free of
+shared mutable state, and the samples are the same for any number of
+threads.
 """
 mutable struct ManufacturedBodyForce{F} <: AbstractBodyForce
     force::F
@@ -46,11 +49,17 @@ function _sample_force(model::ManufacturedBodyForce, t::Float64, metrics)
     xu, yu, xv, yv = mac_points(metrics)
     Fx = zeros(Float64, Nx + 1, Ny)
     Fy = zeros(Float64, Nx, Ny + 1)
-    for j in 1:Ny, i in 1:(Nx + 1)
-        Fx[i, j] = Float64(model.force(xu[i], yu[j], t)[1])
+    # Every point is evaluated independently and written to its own entry, so
+    # the samples do not depend on the number of Julia threads (`julia -t`).
+    Threads.@threads for j in 1:Ny
+        for i in 1:(Nx + 1)
+            Fx[i, j] = Float64(model.force(xu[i], yu[j], t)[1])
+        end
     end
-    for j in 1:(Ny + 1), i in 1:Nx
-        Fy[i, j] = Float64(model.force(xv[i], yv[j], t)[2])
+    Threads.@threads for j in 1:(Ny + 1)
+        for i in 1:Nx
+            Fy[i, j] = Float64(model.force(xv[i], yv[j], t)[2])
+        end
     end
     (all(isfinite, Fx) && all(isfinite, Fy)) || throw(ArgumentError("The manufactured force is not finite at t = $t."))
     model.evaluations += 1

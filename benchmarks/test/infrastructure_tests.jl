@@ -51,6 +51,11 @@ end
         @test GB._stored_gauss_legendre(n)[1] === xs
     end
     @test GB.interval_average(x -> x^3, 0.0, 2.0, 2) ≈ 2.0 atol=1e-14
+    # Cell means distributed over threads equal the serial ones bitwise.
+    stretched = generate_grid(1.0, 1.0, 12, 9; stretch_x=:uniform, stretch_y=:uniform)
+    g(x, y) = exp(sin(3x) * y) + x^2
+    @test bits(vec(GB.cell_averages(g, stretched; n=3, subdivisions=2, threaded=true))) ==
+          bits(vec(GB.cell_averages(g, stretched; n=3, subdivisions=2)))
     grid = generate_grid(1.0, 1.0, 4, 4; stretch_x=:uniform, stretch_y=:uniform)
     A = GB.cell_averages((x, y) -> x^2 * y, grid; n=2)
     for j in 1:4, i in 1:4

@@ -59,17 +59,34 @@ function cell_average(f, x0::Real, x1::Real, y0::Real, y1::Real, n::Integer=8)
 end
 
 """
-    cell_averages(f, grid; n=8, subdivisions=1) -> Matrix
+    cell_averages(f, grid; n=8, subdivisions=1, threaded=false) -> Matrix
 
 Cell averages of `f(x, y)` on the cells of `grid` (`x_u`, `y_v` are the cell
 edges). Each cell is split into `subdivisions^2` subcells, each integrated with
-an `n x n` Gauss rule, for integrands with reduced smoothness.
+an `n x n` Gauss rule, for integrands with reduced smoothness. With
+`threaded = true` the rows of cells are distributed over the Julia threads of
+the session; every cell is computed as in the serial loop, so the result does
+not depend on the number of threads, and `f` must be free of shared mutable
+state.
 """
-function cell_averages(f, grid; n::Integer=8, subdivisions::Integer=1)
-    Nx, Ny = grid.Nx, grid.Ny
-    A = zeros(Float64, Nx, Ny)
+function cell_averages(f, grid; n::Integer=8, subdivisions::Integer=1, threaded::Bool=false)
+    A = zeros(Float64, grid.Nx, grid.Ny)
+    if threaded
+        Threads.@threads for j in 1:grid.Ny
+            _cell_averages_row!(A, f, grid, j, n, subdivisions)
+        end
+    else
+        for j in 1:grid.Ny
+            _cell_averages_row!(A, f, grid, j, n, subdivisions)
+        end
+    end
+    return A
+end
+
+function _cell_averages_row!(A, f, grid, j, n, subdivisions)
+    Nx = grid.Nx
     m = subdivisions
-    for j in 1:Ny, i in 1:Nx
+    for i in 1:Nx
         x0, x1 = grid.x_u[i], grid.x_u[i + 1]
         y0, y1 = grid.y_v[j], grid.y_v[j + 1]
         total = 0.0

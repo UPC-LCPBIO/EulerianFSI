@@ -204,7 +204,9 @@ end
 """
 Exact cell means of a source `f(x, y, t)` at the stage times requested by the
 scheme (a callable `t -> matrix`), cached for the last `capacity` times since
-consecutive steps share a stage time.
+consecutive steps share a stage time. The cells are evaluated on the Julia
+threads of the session (`julia -t n`); the means do not depend on their
+number.
 """
 mutable struct CellMeanSource{F,G}
     f::F
@@ -223,7 +225,8 @@ CellMeanSource(f, grid; n::Integer, subdivisions::Integer, capacity::Integer=4) 
 function (source::CellMeanSource)(t::Real)
     k = findfirst(==(Float64(t)), source.times)
     k === nothing || return source.values[k]
-    values = cell_averages((x, y) -> source.f(x, y, t), source.grid; n=source.n, subdivisions=source.subdivisions)
+    values = cell_averages((x, y) -> source.f(x, y, t), source.grid; n=source.n, subdivisions=source.subdivisions,
+                           threaded=Threads.nthreads() > 1)
     source.evaluations += 1
     push!(source.times, Float64(t))
     push!(source.values, values)
