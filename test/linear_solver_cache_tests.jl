@@ -309,6 +309,95 @@ end
     @test _same_trajectory(run, _cache_run(:closed_cavity, :none))
 end
 
+# Two contexts with the same grid dimensions but other grid operators: a
+# closed cavity on [0, L]^2 (8 x 8 square cells), or a partially open cavity of
+# the regression configurations. The viscosity is the same constant in all.
+function _context_pair_case(name::Symbol; side=1.0, closed=:bordered)
+    if name === :closed
+        grid, metrics = _reg_metrics(side, side, 8, 8)
+        boundary = ClosedDomainBoundaryData(top_velocity=_reg_lid(2.0), resource_top=Dirichlet(1.0))
+        models = _reg_models(1 / 8; growth=NoGrowth(), viscosity=ConstantViscosity(0.05))
+    else
+        c = _reg_configuration(:open_cavity)
+        grid, metrics = _reg_metrics(1.0, 1.0, 8, 8)
+        boundary = c.boundary
+        models = _reg_models(1 / 8; viscosity=ConstantViscosity(0.05))
+    end
+    scheme = StructurePreservingPredictorCorrector(boundary=boundary, closed_saddle_solver=closed)
+    context = build_imex_context(metrics, models; numerics=IMEXNumerics(scheme=scheme))
+    return (context=context, grid=grid, metrics=metrics)
+end
+
+function _context_pair_run(case, work; steps=3, dt=0.01)
+    state = _reg_disk_state(case.grid)
+    make_velocity_compatible!(state, case.context, work; t=0.0)
+    t = 0.0
+    for _ in 1:steps
+        _, taken, _ = integrate_step_admissible!(state, t, dt, case.context, work)
+        t += taken
+    end
+    return (state=state, pressure=diagnostic_pressure(state, t, case.context, work))
+end
+
+@testset "Caches reused with another context of the same dimensions" begin
+    A = _context_pair_case(:closed; side=1.0)
+    B = _context_pair_case(:closed; side=2.0)
+    opsA, opsB = A.context.scheme_operators, B.context.scheme_operators
+    @test (opsA.nfree, length(opsA.cell_volume)) == (opsB.nfree, length(opsB.cell_volume)) && opsA.D != opsB.D
+    same(X, Y) = X.colptr == Y.colptr && X.rowval == Y.rowval && _bitwise(X.nzval, Y.nzval)
+
+    # Viscous operators: an equal viscosity with other grid operators is
+    # assembled again; the memo belongs to the operators it was filled for.
+    nu = fill(0.05, 8, 8)
+    memo = ViscousOperatorMemo()
+    LA = memoized_viscous_operator(memo, opsA, nu)
+    LB = memoized_viscous_operator(memo, opsB, nu)
+    @test LB !== LA && same(LB, build_classified_viscous_operator(opsB, nu)) && !same(LA, LB)
+    @test memo.invalidations == 1 && memoized_viscous_operator(memo, opsB, copy(nu)) === LB
+    @test same(memoized_viscous_operator(memo, opsA, nu), build_classified_viscous_operator(opsA, nu))
+    @test memo.invalidations == 2 && isempty(deepcopy(memo).operators) && deepcopy(memo).owner === nothing
+
+    # Saddle systems: the same L, b and gamma with other grid operators are
+    # assembled and factorized again (bordered and pinned closed solves).
+    r = [0.1 * cos(k) for k in 1:opsA.nfree]
+    g = zeros(length(opsA.cell_volume))
+    bits_of(x) = vcat(x.u, x.p, [x.multiplier])
+    for L in (spzeros(opsA.nfree, opsA.nfree), build_classified_viscous_operator(opsA, nu)), closed in (:bordered, :pinned)
+        cache = SparseFactorizationCache()
+        solve(ops) = solve_classified_saddle(ops, L, 0.01, 0.01, r, g; factorizations=cache, role=:s, closed_solver=closed)
+        reference(ops) = solve_classified_saddle(ops, L, 0.01, 0.01, r, g; closed_solver=closed)
+        @test _bitwise(bits_of(solve(opsA)), bits_of(reference(opsA)))
+        @test _bitwise(bits_of(solve(opsA)), bits_of(reference(opsA)))
+        @test factorization_cache_statistics(cache).reuses == 1               # same context: reused
+        @test _bitwise(bits_of(solve(opsB)), bits_of(reference(opsB)))
+        @test _bitwise(bits_of(solve(opsA)), bits_of(reference(opsA)))
+        @test factorization_cache_statistics(cache).reuses == 1               # other context: not reused
+    end
+
+    # Scalar operators of the phase boundary conditions: keyed on the metrics.
+    bc = BoundaryConditionSetup(Neumann(0.0), Neumann(0.0), Neumann(0.0), Neumann(0.0))
+    scalar = ScalarOperatorMemo()
+    SA = memoized_scalar_operators(scalar, A.metrics, bc)
+    SB = memoized_scalar_operators(scalar, B.metrics, bc)
+    fresh = build_scalar_differential_operators(B.metrics, bc)
+    @test SB !== SA && all(same(getfield(SB, f), getfield(fresh, f)) for f in fieldnames(typeof(fresh))
+                           if getfield(fresh, f) isa SparseMatrixCSC)
+
+    # The workspace of one simulation used for another: bitwise the
+    # trajectory of a fresh workspace (other geometry; other boundary
+    # classification on the same grid; pinned closed solve).
+    for (first, second) in ((A, B), (_context_pair_case(:closed), _context_pair_case(:open)),
+                            (_context_pair_case(:closed; closed=:pinned), _context_pair_case(:closed; side=2.0, closed=:pinned)))
+        shared = allocate_imex_workspace(first.metrics)
+        _context_pair_run(first, shared)
+        reused = _context_pair_run(second, shared)
+        fresh_run = _context_pair_run(second, allocate_imex_workspace(second.metrics))
+        @test all(_bitwise(getfield(reused.state, f), getfield(fresh_run.state, f))
+                  for f in (:U, :V, :phi, :resource, :sigma_xx, :sigma_yy, :sigma_xy))
+        @test _bitwise(reused.pressure, fresh_run.pressure)
+    end
+end
+
 @testset "Factorization reuse: trajectories bitwise equal to fresh factorizations" begin
     @test_throws ArgumentError StructurePreservingPredictorCorrector(factorization_reuse=:always)
     @test StructurePreservingPredictorCorrector().factorization_reuse === :full

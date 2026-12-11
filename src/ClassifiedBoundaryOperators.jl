@@ -793,35 +793,48 @@ end
 The last `capacity` viscous operators assembled by
 [`memoized_viscous_operator`](@ref), each with a private copy of the
 viscosity it was assembled from. The operator is a function of the
-viscosity and of the (fixed) operators of the grid, so a viscosity equal
-bitwise to a stored one gives the stored operator. The stored operators are
-shared with the caller and must not be modified.
+viscosity and of the operators of the grid (`ClassifiedMACOperators`): the
+memo records the operators it was filled for (`owner`) and is emptied when
+it is called with other ones (`invalidations` counts this), so a viscosity
+equal bitwise to a stored one gives the stored operator only for the same
+grid operators. The stored operators are shared with the caller and must not
+be modified. `deepcopy` returns an empty memo.
 """
 mutable struct ViscousOperatorMemo
     capacity::Int
+    owner::Union{Nothing,ClassifiedMACOperators}
     viscosities::Vector{Vector{Float64}}
     operators::Vector{SparseMatrixCSC{Float64,Int}}
     hits::Int
     assemblies::Int
+    invalidations::Int
 
     function ViscousOperatorMemo(; capacity::Integer = 2)
         capacity >= 1 || throw(ArgumentError("capacity must be positive."))
-        return new(Int(capacity), Vector{Float64}[], SparseMatrixCSC{Float64,Int}[], 0, 0)
+        return new(Int(capacity), nothing, Vector{Float64}[], SparseMatrixCSC{Float64,Int}[], 0, 0, 0)
     end
 end
+
+Base.deepcopy_internal(memo::ViscousOperatorMemo, ::IdDict) = ViscousOperatorMemo(capacity = memo.capacity)
 
 """
     memoized_viscous_operator(memo, ops, nu) -> L
 
 [`build_classified_viscous_operator`](@ref)`(ops, nu)`, returned from `memo`
-when `nu` equals bitwise a viscosity stored there (always for the same
-`ops`: a memo belongs to one grid). With `memo = nothing` the operator is
-assembled.
+when `nu` equals bitwise a viscosity stored there for the same `ops`
+(identical, `===`). A memo called with other operators is emptied first.
+With `memo = nothing` the operator is assembled.
 """
 memoized_viscous_operator(::Nothing, ops::ClassifiedMACOperators, nu::AbstractArray) =
     build_classified_viscous_operator(ops, nu)
 
 function memoized_viscous_operator(memo::ViscousOperatorMemo, ops::ClassifiedMACOperators, nu::AbstractArray{Float64})
+    if memo.owner !== ops
+        memo.owner === nothing || (memo.invalidations += 1)
+        empty!(memo.viscosities)
+        empty!(memo.operators)
+        memo.owner = ops
+    end
     key = reinterpret(UInt64, vec(nu))
     for k in eachindex(memo.viscosities)
         if reinterpret(UInt64, memo.viscosities[k]) == key
@@ -1120,9 +1133,10 @@ mutable struct SparseFactorizationCache
     release_after::Int
     matrices::Dict{Symbol,SparseMatrixCSC{Float64,Int}}
     factorizations::Dict{Symbol,_UmfpackLU}
-    # The data (L, b, gamma, kind) a saddle entry was assembled from, if it
-    # was assembled by `solve_classified_saddle`; see `_saddle_source_matches`.
-    sources::Dict{Symbol,Tuple{SparseMatrixCSC{Float64,Int},UInt64,UInt64,Symbol}}
+    # The data (L, b, gamma, kind) a saddle entry was assembled from and the
+    # grid operators it was assembled with, if it was assembled by
+    # `solve_classified_saddle`; see `_saddle_source_matches`.
+    sources::Dict{Symbol,Tuple{SparseMatrixCSC{Float64,Int},UInt64,UInt64,Symbol,ClassifiedMACOperators}}
     # Consecutive factorizations of a changed matrix, per role (0 after a reuse).
     misses::Dict{Symbol,Int}
     solves::Int
@@ -1137,7 +1151,8 @@ mutable struct SparseFactorizationCache
         ))
         release_after >= 1 || throw(ArgumentError("release_after must be positive."))
         return new(mode, Int(release_after), Dict{Symbol,SparseMatrixCSC{Float64,Int}}(), Dict{Symbol,_UmfpackLU}(),
-                   Dict{Symbol,Tuple{SparseMatrixCSC{Float64,Int},UInt64,UInt64,Symbol}}(), Dict{Symbol,Int}(),
+                   Dict{Symbol,Tuple{SparseMatrixCSC{Float64,Int},UInt64,UInt64,Symbol,ClassifiedMACOperators}}(),
+                   Dict{Symbol,Int}(),
                    0, 0, 0, 0, 0)
     end
 end
@@ -1338,26 +1353,26 @@ _saddle_solve(K::SparseMatrixCSC{Float64,Int}, rhs::AbstractVector{Float64}, cac
 _saddle_solve(K::AbstractMatrix, rhs::AbstractVector, cache = nothing, role::Symbol = :saddle) = Matrix(K) \ rhs
 
 # A saddle matrix is a function of (ops, L, b, gamma) and of the kind of
-# system (:open, :bordered or :pinned), with `ops` fixed for a workspace.
-# When the entry `role` was assembled from data equal bitwise to the present
-# ones, its stored matrix is the matrix `build` would assemble, and the
-# assembly and the comparison of the assembled matrix are skipped. Any other
-# case assembles the matrix and goes through `_cached_factorization`, which
-# validates it.
-function _saddle_source_matches(cache::SparseFactorizationCache, role::Symbol, L, b, gamma, kind::Symbol)
+# system (:open, :bordered or :pinned). When the entry `role` was assembled
+# with the same grid operators (identical, `===`) from data equal bitwise to
+# the present ones, its stored matrix is the matrix `build` would assemble,
+# and the assembly and the comparison of the assembled matrix are skipped.
+# Any other case, other grid operators included, assembles the matrix and
+# goes through `_cached_factorization`, which compares it with the stored one.
+function _saddle_source_matches(cache::SparseFactorizationCache, role::Symbol, ops, L, b, gamma, kind::Symbol)
     L isa SparseMatrixCSC{Float64,Int} && b isa Float64 && gamma isa Float64 || return false
     source = get(cache.sources, role, nothing)
     source === nothing && return false
-    stored_L, b_bits, gamma_bits, stored_kind = source
-    return stored_kind === kind && b_bits == reinterpret(UInt64, b) && gamma_bits == reinterpret(UInt64, gamma) &&
-           haskey(cache.factorizations, role) && _same_matrix(stored_L, L)
+    stored_L, b_bits, gamma_bits, stored_kind, stored_ops = source
+    return stored_ops === ops && stored_kind === kind && b_bits == reinterpret(UInt64, b) &&
+           gamma_bits == reinterpret(UInt64, gamma) && haskey(cache.factorizations, role) && _same_matrix(stored_L, L)
 end
 
 # The factorization of the saddle matrix `build(ops, L, b, gamma)` and the
 # matrix itself (the stored copy when the assembly is skipped).
 function _assembled_saddle_factorization(build, ops, L, b, gamma, kind::Symbol, cache, role::Symbol)
     if cache isa SparseFactorizationCache && cache.mode !== :none
-        if _saddle_source_matches(cache, role, L, b, gamma, kind)
+        if _saddle_source_matches(cache, role, ops, L, b, gamma, kind)
             cache.solves += 1
             cache.reuses += 1
             return _stored_factorization!(cache, role), cache.matrices[role]
@@ -1365,7 +1380,7 @@ function _assembled_saddle_factorization(build, ops, L, b, gamma, kind::Symbol, 
         K = build(ops, L, b, gamma)
         F = _cached_factorization(cache, role, K)
         if L isa SparseMatrixCSC{Float64,Int} && b isa Float64 && gamma isa Float64 && haskey(cache.factorizations, role)
-            cache.sources[role] = (copy(L), reinterpret(UInt64, b), reinterpret(UInt64, gamma), kind)
+            cache.sources[role] = (copy(L), reinterpret(UInt64, b), reinterpret(UInt64, gamma), kind, ops)
         end
         return F, K
     end

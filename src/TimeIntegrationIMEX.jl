@@ -565,8 +565,8 @@ mutable struct PredictorCorrectorWorkspace
     # their exact matrices and never carry state between steps; see
     # `SparseFactorizationCache`.
     factorizations::SparseFactorizationCache
-    # The last viscous operators, keyed by their viscosities; see
-    # `ViscousOperatorMemo`.
+    # The last viscous operators, keyed by their viscosities, for the grid
+    # operators the memo was filled for; see `ViscousOperatorMemo`.
     viscous_operators::ViscousOperatorMemo
     # The scalar differential operators of the phase boundary conditions,
     # keyed by the conditions; see `ScalarOperatorMemo`.
