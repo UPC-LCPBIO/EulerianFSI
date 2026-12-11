@@ -962,3 +962,123 @@ tolerance was changed. Precursors at N ≥ 128 run close to the check.
 The benchmark suite on Julia 1.12.7 ran in a local clone of the repository
 with its benchmark environment instantiated by 1.12.7. The repository's
 manifests are unchanged by every run.
+
+## Audit follow-up after a1f5040
+
+### Caches reused with another context
+
+Two caches assumed the grid operators fixed:
+- the viscous operator memo was keyed on the viscosity only;
+- the saddle source shortcut (`_saddle_source_matches`) on (L, b, gamma,
+  kind) only.
+
+The matrix-keyed factorization cache and the scalar operator memo (keyed on
+the metrics object) were not affected.
+
+Measured with two closed cavities of the same dimensions, [0,1]² and
+[0,2]² on 8 × 8 cells (112 velocity unknowns, 64 cells, different `D`),
+with the same constant viscosity and the same b = gamma = 0.01:
+
+| reuse with the second cavity | result before the fix |
+|---|---|
+| viscous memo | the first cavity's operator (max entry difference 16.8) |
+| saddle solve, bordered, L = 0 or the same L | pressure off by 1.5 |
+| saddle solve, pinned, L = 0 or the same L | pressure off by 1.5, velocity by 5e-3, divergence defect 0.04 |
+| workspace of the first simulation for the second | velocity off by 0.041 after 3 steps |
+
+The fix (`ff627a2`):
+- **Viscous memo.** It records the operators it was filled for (`owner`)
+  and is emptied when called with other ones (`invalidations` counts
+  this). A deepcopy is an empty memo.
+- **Saddle source.** A source matches only for identical operators
+  (`===`). Otherwise the matrix is assembled and the matrix-keyed cache
+  decides.
+
+All cases above then equal fresh solves bitwise. The new testset "Caches
+reused with another context of the same dimensions" covers:
+- the memo;
+- bordered and pinned solves with L = 0 and the same L;
+- the scalar memo;
+- shared workspaces across another geometry, another boundary
+  classification on the same grid, and the pinned solve.
+
+It fails at 12 assertions with the two identity checks removed.
+Fixed-context runs are unchanged (A/B below).
+
+### Strict comparison of closed-domain runs
+
+`closed_solver_check.jl --mode=compare` used the shorter series and skipped
+missing snapshots. It now requires:
+- complete runs (manifest status `completed`) of the same case, version
+  and parameters, with the output directory excepted: the parameter hash
+  covers it, so the parameters are compared one by one;
+- the same final time, steps and rejections;
+- the same series columns, rows and row times;
+- the same snapshot files, fields, shapes and times.
+
+Nonfinite values are compared position by position. A value finite in one
+run only, or different nonfinite values, is a problem. Every problem is
+listed and the script exits with status 1.
+
+The three production comparisons (impulsive N=64, smooth N=64, impulsive
+N=128) pass, with the same differences as before and no nonfinite mismatch.
+Damaged copies of the pinned smooth run are rejected:
+- a removed last row and last snapshot with status `stopped`: 3 problems;
+- one NaN in a series column: 1 problem;
+- no manifest: 1 problem.
+
+### Checkpoint continuation
+
+`checkpoint_continuation(checkpoint, sim)` separates two statements:
+- **mathematical compatibility:** the case, grid and parameter hash
+  checked by `load_checkpoint!`;
+- **bitwise reproduction**, with three verdicts:
+  - *not expected*: `closed_saddle_solver`, `equal_viscosity` or the BLAS
+    threads differ;
+  - *not established*: the code, Julia version, Julia threads,
+    environments or uncommitted changes differ, or are not recorded;
+  - *expected* otherwise.
+
+A different `factorization_reuse` is listed without effect on the verdict,
+since its modes give bitwise-equal results. `load_checkpoint!` prints the
+differences unless the reproduction is expected. The `continue` modes of
+`kolmogorov_flow` and `channel_obstruction` record the comparison in their
+manifests.
+
+Older checkpoints load as before. The stored N=32 Kolmogorov precursor
+(written with 8 BLAS threads, without solver options or Julia threads)
+continued with `--closed_saddle_solver=pinned` and 1 BLAS thread is
+reported as compatible, with reproduction not expected.
+
+### Thread study script
+
+`thread_study.sh` changes:
+- **CPUs.** `--max_cpus` is required, and runs needing more CPUs are
+  skipped and recorded. `--cpu_list` binds the processes with `taskset`;
+  in a throughput run, process i goes to the i-th CPU.
+- **Solver options.** `--solver_options` passes validated solver options
+  (for example `--closed_saddle_solver=pinned`) to every run.
+- **Memory.** Throughput runs must fit `--max_total_memory_gib` as well as
+  the available memory. A watchdog stops the running processes below
+  `--memory_floor_gib`.
+- **Failures.** Exit statuses go to `status.csv`. A failed single run skips
+  its case and grid, incomplete throughput runs are kept out of
+  `throughput.csv`, and the script exits with status 1 on any failure.
+
+These were exercised with a stub executable (argument checks, CPU and
+memory limits, binding, a failing case, the memory stop). One real run, the
+lid cavity at N=16 with BLAS threads 1 and 2, used the pinned solver.
+
+### Validation at c3a4199 (last numerical change: ff627a2)
+
+| check | result |
+|---|---|
+| root suite, Julia 1.13.2, `-t 1` | 9506 passed, 0 failed or errored |
+| benchmark suite, Julia 1.13.2, `-t 1` | 2762 passed, 0 failed or errored |
+| root suite, Julia 1.12.7, `-t 1` | 9506 passed, 0 failed or errored |
+| benchmark suite, Julia 1.12.7, `-t 1` (local clone) | 2762 passed, 0 failed or errored |
+| A/B matrix against 282b480 (default options) | 16/16 configurations bitwise identical |
+| lid-driven cavity configurations of the matrix with `closed_saddle_solver = pinned`, against the dumps of the pinned solve before the fix | 5/5 bitwise identical |
+| strict comparison of the three production runs of the pinned solve | all pass |
+
+The repository's manifests are unchanged.
