@@ -409,6 +409,7 @@ Command-line entry point: `--mode=<study>` and `--name=value` overrides of
 any parameter of sections 1 and 2.
 """
 function main(args)
+    args = configure_blas_threads!(args)
     p = lid_driven_cavity_parameters()
     mode = option_value(args, "mode", "smoke")
     mode in ("smoke", "run", "temporal") || throw(ArgumentError("Unknown mode $mode."))

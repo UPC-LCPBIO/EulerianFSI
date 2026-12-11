@@ -120,6 +120,16 @@ There are two ways to change a run:
 expansion also accepts its original selector `--variant=<study>`, and the
 twisted expansion `--study=<study>`; giving both spellings is an error.
 
+Threads are chosen explicitly; nothing selects the number of processors of
+the machine. Julia threads are set when Julia starts (`julia -t n`; the
+manufactured data of the twisted expansion are sampled on them, with the same
+result for any number). `--blas_threads=n` sets the BLAS threads of the
+sparse factorizations; it is not a case parameter. Without it the BLAS
+library default applies, which depends on the machine. One BLAS thread gives
+results independent of the machine; more threads change the rounding of the
+factorizations. Both numbers are recorded in the manifest. An absolute
+`output_directory` places the outputs outside the repository.
+
 Every benchmark has the same parameter names for the same things: `Re`, `Ca`,
 `Pe` (Reynolds, Cauchy and Peclet numbers), `Da_g`, `K_G`, `Da_c`, `K_C`
 (growth and consumption rates and their saturation constants),

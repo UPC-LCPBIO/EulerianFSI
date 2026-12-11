@@ -34,6 +34,19 @@ const GB = BenchmarkUtilities
     end
 end
 
+@testset "Driver option for the BLAS threads" begin
+    before = BLAS.get_num_threads()
+    @test GB.configure_blas_threads!(["--N=3", "--blas_threads=2", "--mode=run"]) == ["--N=3", "--mode=run"]
+    @test BLAS.get_num_threads() == 2
+    @test isempty(GB.configure_blas_threads!(["--blas-threads=1"])) && BLAS.get_num_threads() == 1
+    @test_throws ArgumentError GB.configure_blas_threads!(["--blas_threads=0"])
+    @test_throws ArgumentError GB.configure_blas_threads!(["--blas_threads=two"])
+    @test GB.configure_blas_threads!(["--N=3"]) == ["--N=3"]
+    record = GB.provenance_record()
+    @test record["blas_threads"] == 1 && record["julia_threads"] == Threads.nthreads()
+    BLAS.set_num_threads(before)
+end
+
 @testset "Gauss-Legendre quadrature and averages" begin
     for n in 1:8
         x, w = GB.gauss_legendre(n)

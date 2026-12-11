@@ -45,7 +45,7 @@ Source and environment provenance of a run:
   `outputs/` are ignored);
 - SHA-256 checksums of the root and benchmark (`benchmarks/`)
   `Project.toml`/`Manifest.toml`;
-- the Julia version and the number of BLAS threads;
+- the Julia version and the numbers of Julia and BLAS threads;
 - the local time at which the record was made.
 """
 function provenance_record(; root=repository_root())
@@ -65,6 +65,7 @@ function provenance_record(; root=repository_root())
         "git_dirty" => status == "unavailable" ? "unavailable" : !isempty(status),
         "julia_version" => string(VERSION),
         "blas_threads" => LinearAlgebra.BLAS.get_num_threads(),
+        "julia_threads" => Threads.nthreads(),
         "created" => Libc.strftime("%Y-%m-%dT%H:%M:%S%z", time()),
         "sha256" => checksums,
     )

@@ -560,6 +560,7 @@ relative checkpoint path is read from the working directory or, failing
 that, from the repository root.
 """
 function main(args)
+    args = configure_blas_threads!(args)
     p = kolmogorov_parameters()
     p["mode"] = option_value(args, "mode", "smoke")
     apply_overrides!(p, filter(a -> !startswith(a, "--checkpoint="), args))

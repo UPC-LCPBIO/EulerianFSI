@@ -1,6 +1,7 @@
 # Case parameters: typed defaults, command-line overrides and the versioned
 # run manifest.
 
+export configure_blas_threads!
 export CaseParameters, parameter, apply_overrides!, parameters_dict, write_run_manifest, parameter_hash,
        option_value, rename_option, note_fixed_options
 
@@ -89,6 +90,35 @@ function apply_overrides!(p::CaseParameters, args)
         p.values[name] = _parse_parameter(p.values[name], text, name)
     end
     return p
+end
+
+"""
+    configure_blas_threads!(args) -> Vector{String}
+
+Driver option `--blas_threads=n` (or `--blas-threads=n`, `n >= 1`): sets the
+number of BLAS threads of the run and returns `args` without it. It is not a
+case parameter and does not enter the parameter hash. Without the option the
+BLAS library default is kept. In every case the number in use is recorded in
+the provenance of the manifest.
+
+The sparse factorizations use BLAS kernels whose sums depend on the number
+of threads: one BLAS thread gives results independent of the machine's
+default, more threads change the rounding. Julia threads are set when Julia
+is started (`julia -t n`).
+"""
+function configure_blas_threads!(args)
+    remaining = String[]
+    for a in args
+        m = match(r"^--blas[_-]threads=(.*)$", a)
+        if m === nothing
+            push!(remaining, a)
+            continue
+        end
+        n = tryparse(Int, m.captures[1])
+        (n !== nothing && n >= 1) || throw(ArgumentError("--blas_threads must be a positive integer: $a"))
+        LinearAlgebra.BLAS.set_num_threads(n)
+    end
+    return remaining
 end
 
 """

@@ -430,6 +430,7 @@ Command-line entry point: `--mode=<study>` (or `--variant=<study>`) and
 `--name=value` overrides of any parameter of sections 1 and 2.
 """
 function main(args)
+    args = configure_blas_threads!(args)
     args = rename_option(args, "mode" => "variant")
     p = homogeneous_expansion_parameters()
     homogeneous_expansion_variant!(p, option_value(args, "variant", "smoke"))

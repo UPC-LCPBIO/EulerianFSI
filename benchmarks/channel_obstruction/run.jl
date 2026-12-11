@@ -770,6 +770,7 @@ relative checkpoint path is read from the working directory or, failing
 that, from the repository root.
 """
 function main(args)
+    args = configure_blas_threads!(args)
     p = channel_obstruction_parameters()
     mode = option_value(args, "mode", "smoke")
     mode in ("smoke", "run", "continue") || throw(ArgumentError("Unknown mode $mode."))

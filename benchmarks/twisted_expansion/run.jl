@@ -376,6 +376,7 @@ Command-line entry point: `--phase=uniform|graded`, `--mode=<study>` (or
 1 and 2.
 """
 function main(args)
+    args = configure_blas_threads!(args)
     args = rename_option(args, "mode" => "study")
     p = twisted_expansion_parameters()
     p["phase"] = option_value(args, "phase", "uniform")
