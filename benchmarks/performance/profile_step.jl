@@ -12,11 +12,14 @@
 #   warmup_N      grid of the compilation warm-up (default 16; 0 skips it)
 #   profile_steps further steps under the sampling profiler (default 0)
 #   blas_threads  BLAS threads (default 1); Julia threads are set with `julia -t`
-#   closed_saddle_solver  bordered or pinned (default: that of the case)
 #   tree          source tree whose benchmarks are run (default: this repository)
 #   label         free label stored with the row (default "")
+#   release_after consecutive matrix changes after which a role's numeric
+#                 factors are freed between solves (0: never; default: the cache's)
 #   results       CSV file the row is appended to (default: none)
-# Any other `--name=value` overrides a parameter of the case.
+# Any other `--name=value` overrides a parameter of the case, the solver options
+# included (`--closed_saddle_solver=pinned`, `--factorization_reuse=none`,
+# `--equal_viscosity=constant`).
 #
 # The warm-up compiles the code paths on a small grid; the timed steps start
 # from a fresh simulation of the requested grid after a full garbage
@@ -28,8 +31,11 @@ using .PerformanceHarness
 using Statistics
 using Printf
 
-const HARNESS_OPTIONS = ("closed_saddle_solver", "case", "N", "steps", "total_steps", "warmup_N", "profile_steps", "blas_threads",
+const HARNESS_OPTIONS = ("release_after", "case", "N", "steps", "total_steps", "warmup_N", "profile_steps", "blas_threads",
                          "tree", "label", "results")
+
+_scheme_field(sim, name) = hasproperty(sim.context.numerics.scheme, name) ?
+    string(getproperty(sim.context.numerics.scheme, name)) : ""
 
 function main(args)
     options, overrides = parse_options(args, HARNESS_OPTIONS)
@@ -43,13 +49,19 @@ function main(args)
     julia_threads, blas_threads = configure_threads!(options)
 
     memory_start = process_memory()
-    scheme = scheme_options(options)
-    warmup_seconds = warmup_N > 0 ? warm_up!(case, warmup_N; total_steps=total_steps, overrides=overrides,
-                                             scheme_options=scheme) : NaN
+    warmup_seconds = warmup_N > 0 ? warm_up!(case, warmup_N; total_steps=total_steps, overrides=overrides) : NaN
 
-    build_seconds = @elapsed (sim, T_end) = build_case(case, N; total_steps=total_steps, overrides=overrides,
-                                                       scheme_options=scheme)
+    build_seconds = @elapsed (sim, T_end) = build_case(case, N; total_steps=total_steps, overrides=overrides)
+    # Harness option: the number of consecutive changes after which a role's
+    # numeric factors are freed between solves (0: never).
+    release_after = option(options, "release_after", -1)
+    if release_after >= 0 && hasproperty(sim.work.predictor_corrector.factorizations, :release_after)
+        sim.work.predictor_corrector.factorizations.release_after = release_after == 0 ? typemax(Int) : release_after
+    end
     memory_built = process_memory()
+    # Steps already counted by the controller at the build (the precursor of
+    # a continuation restored from its checkpoint); the cache is the build's.
+    steps_at_build = sim.controller.steps
     run = run_steps!(sim, T_end, steps)
     memory_run = process_memory()
     taken = length(run.step_seconds)
@@ -69,7 +81,7 @@ function main(args)
     pc = sim.work.predictor_corrector
     cache = hasproperty(pc, :factorizations) ?
         solver_package().ClassifiedBoundaryOperators.factorization_cache_statistics(pc.factorizations) : nothing
-    total_steps_run = sim.controller.steps
+    total_steps_run = sim.controller.steps - steps_at_build
     row = (;
         label=option(options, "label", ""), case=case, N=N, Nx=sim.metrics.Nx, Ny=sim.metrics.Ny,
         velocity_unknowns=ops.nfree, cells=length(ops.cell_volume),
@@ -83,7 +95,11 @@ function main(args)
         bytes_per_step=run.bytes / taken, gc_fraction=run.gc_seconds / run.seconds,
         rss_start_mib=memory_start.rss_mib, rss_built_mib=memory_built.rss_mib,
         rss_end_mib=memory_run.rss_mib, peak_rss_mib=memory_run.peak_rss_mib,
-        closed_saddle_solver=string(get(options, "closed_saddle_solver", "")),
+        closed_saddle_solver=_scheme_field(sim, :closed_saddle_solver),
+        factorization_reuse=_scheme_field(sim, :factorization_reuse),
+        release_after=hasproperty(sim.work.predictor_corrector.factorizations, :release_after) ?
+            sim.work.predictor_corrector.factorizations.release_after : -1,
+        viscosity_model=string(nameof(typeof(sim.context.models.viscosity))),
         factorizations_per_step=cache === nothing ? NaN : cache.factorizations / total_steps_run,
         reuses_per_step=cache === nothing ? NaN : cache.reuses / total_steps_run,
         symbolic_reuses_per_step=cache === nothing ? NaN : cache.symbolic_reuses / total_steps_run,

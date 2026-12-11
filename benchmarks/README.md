@@ -228,6 +228,25 @@ manifest and their hash identifies checkpoints. Adding a parameter, or
 changing a default, gives a new hash; a checkpoint written before can then
 be read only with the parameter check disabled (see below).
 
+### Solver options
+
+Three options select how the discrete equations are solved, not which
+equations. They are given like parameters, on the command line of every
+driver or in `p[...]`, but they are not part of the parameter hash (a
+checkpoint can be continued with other solver options) and the manifest
+records them under `provenance.solver_options` instead of `parameters`:
+
+| Option | Values | Effect |
+|:-------|:-------|:-------|
+| `factorization_reuse` | `full` (default), `numeric`, `none` | reuse of the sparse factorizations of the scheme; `none` is the original path, a fresh factorization per solve. All three give bitwise-equal results. |
+| `closed_saddle_solver` | `bordered` (default), `pinned` | solution of the saddle-point systems of a domain without pressure faces (the lid-driven cavity). `pinned` factorizes a matrix without the dense border and recovers the bordered solution from it (`performance/closed_domain_solver.md`); it agrees with `bordered` up to rounding and is much cheaper on fine grids. |
+| `equal_viscosity` | `harmonic` (default), `constant` | cases with two phase viscosities (`Lambda_mu`): with `constant`, equal phase viscosities (`Lambda_mu = 1`) give `ConstantViscosity` instead of the harmonic interpolation, whose evaluation varies at the level of rounding. The two agree up to rounding, not bitwise. |
+
+```bash
+julia --project=benchmarks benchmarks/lid_driven_cavity/run.jl --mode=run --N=128 \
+    --closed_saddle_solver=pinned --equal_viscosity=constant --blas_threads=1
+```
+
 ## Results
 
 Results are written under `outputs/benchmarks/growth/<case>/` of the

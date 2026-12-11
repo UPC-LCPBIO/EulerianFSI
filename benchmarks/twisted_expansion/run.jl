@@ -109,7 +109,7 @@ or `graded`; `grids` and `step_counts` list the runs (equal steps over
 exact face and cell means.
 """
 twisted_expansion_parameters() =
-    CaseParameters("twisted_expansion", 1, vcat(physical_parameters(), numerical_parameters()))
+    CaseParameters("twisted_expansion", 1, vcat(physical_parameters(), numerical_parameters(), solver_option_parameters()))
 
 # ==============================================================================
 # 3. Computational domain and mesh

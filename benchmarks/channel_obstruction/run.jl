@@ -180,7 +180,8 @@ and no closing time is predicted.
   fails.
 """
 channel_obstruction_parameters() =
-    CaseParameters("channel_obstruction", 1, vcat(physical_parameters(), numerical_parameters()))
+    CaseParameters("channel_obstruction", 1, vcat(physical_parameters(), numerical_parameters(),
+                        solver_option_parameters(equal_viscosity=true)))
 
 # ==============================================================================
 # 3. Computational domain and mesh
@@ -347,7 +348,7 @@ function channel_models(p::CaseParameters, Ny::Integer)
     return FSIModels(
         growth_source=SaturatingResourceGrowth(channel_obstruction_growth_rate(p), p["K_G"]),
         resource_consumption=SaturatingResourceConsumption(p["Da_c"], p["K_C"]),
-        viscosity=HarmonicPhaseViscosity(1 / p["Re"], p["Lambda_mu"] / p["Re"]),
+        viscosity=phase_viscosity_model(p, 1 / p["Re"], p["Lambda_mu"] / p["Re"]),
         diffusivity=HarmonicPhaseDiffusivity(1 / p["Pe"], p["Lambda_D"] / p["Pe"]),
         elastic_stress=LinearInternalTensorStress(1 / p["Ca"]),
         phase_field_method=phase_field_method(p, Ny),
@@ -364,7 +365,7 @@ phase_field_method(p::CaseParameters, Ny::Integer) = PirozzoliUWCDIPhaseField(Ny
 """StructurePreservingPredictorCorrector on the partially open channel."""
 channel_scheme(p::CaseParameters, settings::ControllerSettings) =
     StructurePreservingPredictorCorrector(boundary=channel_obstruction_boundary(p), cfl_max=p["cfl_max"],
-                                          max_rejections=settings.max_rejections)
+                                          max_rejections=settings.max_rejections; solver_scheme_keywords(p)...)
 
 # ==============================================================================
 # 8. Time integration

@@ -47,6 +47,7 @@ function save_checkpoint(directory::AbstractString, sim::Simulation; label::Abst
         ),
         "ledger" => Dict{String,Any}(k => float_bits(v) for (k, v) in sim.ledger),
         "provenance" => provenance_record(),
+        "solver_options" => solver_options(sim.parameters),
         "time_readable" => ctl.t,
     )
     for (k, v) in extra

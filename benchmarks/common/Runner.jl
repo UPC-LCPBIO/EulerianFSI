@@ -277,7 +277,7 @@ function build_channel_simulation(parameters::CaseParameters; N::Integer, bounda
     grid = generate_grid(1.0, 1.0, N, N; stretch_x=:uniform, stretch_y=:uniform)
     metrics = build_mesh_metrics(grid; periodic_x=true, periodic_y=false)
     scheme = StructurePreservingPredictorCorrector(boundary=boundary, cfl_max=cfl_max, max_rejections=max_rejections,
-                                                   fluid_only=fluid_only)
+                                                   fluid_only=fluid_only; solver_scheme_keywords(parameters)...)
     context = build_imex_context(metrics, models; numerics=IMEXNumerics(scheme=scheme))
     work = allocate_imex_workspace(metrics)
     sxx, syy, sxy = zeros(N, N), zeros(N, N), zeros(N, N)

@@ -15,7 +15,7 @@ using Printf
 using Profile
 using SparseArrays
 
-export solver_package, with_scheme_options!, scheme_options, parse_options, harness_tree, load_benchmarks!, case_names, build_case, run_steps!, warm_up!,
+export solver_package, parse_options, harness_tree, load_benchmarks!, case_names, build_case, run_steps!, warm_up!,
        configure_threads!, provenance_row, process_memory, categorized_profile, PROFILE_CATEGORIES,
        dump_state, compare_dumps, write_csv_row, option
 
@@ -52,12 +52,6 @@ option(options, name, default::Bool) = parse(Bool, get(options, name, string(def
 
 """Root of the source tree whose benchmarks are loaded (`--tree`, default: this repository)."""
 harness_tree(options) = abspath(get(options, "tree", joinpath(@__DIR__, "..", "..")))
-
-"""The scheme keywords given as harness options (`--closed_saddle_solver=pinned`)."""
-function scheme_options(options)
-    solver = get(options, "closed_saddle_solver", "")
-    return isempty(string(solver)) ? (;) : (closed_saddle_solver=Symbol(solver),)
-end
 
 """
     configure_threads!(options) -> (julia_threads, blas_threads)
@@ -112,7 +106,7 @@ equal steps over `[0, T]` of the fixed-step cases.
 """
 const CASES = (
     "homogeneous_expansion", "twisted_uniform", "twisted_graded", "lid_driven_cavity", "open_cavity",
-    "channel_pressure", "channel_velocity", "kolmogorov_coupled", "kolmogorov_fluid_only",
+    "channel_pressure", "channel_velocity", "kolmogorov_coupled", "kolmogorov_fluid_only", "kolmogorov_growing",
 )
 case_names() = CASES
 
@@ -122,43 +116,14 @@ function _apply!(p, overrides)
 end
 
 """
-    build_case(case, N; total_steps=1024, overrides=String[], scheme_options=(;)) -> (sim, T_end)
+    build_case(case, N; total_steps=1024, overrides=String[]) -> (sim, T_end)
 
-A fresh simulation of `case` on grid `N`. `scheme_options` (keywords of
-`StructurePreservingPredictorCorrector`, for example
-`closed_saddle_solver = :pinned`) replace those of the case's scheme after the
-case is built: the initial projection of the case is done with its own
-scheme.
+A fresh simulation of `case` on grid `N`, built by the benchmark's own builder
+with the case parameters changed by `overrides` (`--name=value`), the solver
+options included (`--closed_saddle_solver=pinned`, `--factorization_reuse=none`,
+`--equal_viscosity=constant`).
 """
-function build_case(case::AbstractString, N::Integer; total_steps::Integer=1024, overrides=String[],
-                    scheme_options=(;))
-    sim, T_end = _build_case(case, N; total_steps=total_steps, overrides=overrides)
-    isempty(scheme_options) || with_scheme_options!(sim; scheme_options...)
-    return sim, T_end
-end
-
-"""Replace keywords of the scheme of `sim` (the context is rebuilt; nothing else changes)."""
-function with_scheme_options!(sim; kwargs...)
-    E = solver_package()
-    c = sim.context
-    n = c.numerics
-    s = n.scheme
-    current = (boundary=s.boundary, cfl_max=s.cfl_max, max_rejections=s.max_rejections, fluid_only=s.fluid_only)
-    for name in (:factorization_reuse, :closed_saddle_solver)
-        hasproperty(s, name) && (current = merge(current, NamedTuple{(name,)}((getproperty(s, name),))))
-    end
-    scheme = E.TimeIntegrationIMEX.StructurePreservingPredictorCorrector(; merge(current, values(kwargs))...)
-    numerics = E.TimeIntegrationIMEX.IMEXNumerics(; scheme=scheme, linear_solvers=n.linear_solvers,
-        structure_extension=n.structure_extension, projection_reltol=n.projection_reltol,
-        projection_maxiter=n.projection_maxiter, projection_restart=n.projection_restart,
-        stage1_constraint_atol=n.stage1_constraint_atol, stage1_constraint_rtol=n.stage1_constraint_rtol,
-        check_stage1_constraint=n.check_stage1_constraint)
-    sim.context = E.TimeIntegrationIMEX.IMEXContext(c.metrics, c.bcs, c.models, numerics, c.projection_system,
-                                                    c.velocity_gradients, c.scheme_operators)
-    return sim
-end
-
-function _build_case(case::AbstractString, N::Integer; total_steps::Integer=1024, overrides=String[])
+function build_case(case::AbstractString, N::Integer; total_steps::Integer=1024, overrides=String[])
     if case == "homogeneous_expansion"
         B = _bm(:HomogeneousExpansionBenchmark)
         p = _apply!(B.homogeneous_expansion_parameters(), overrides)
@@ -202,6 +167,29 @@ function _build_case(case::AbstractString, N::Integer; total_steps::Integer=1024
         p["N"] = N
         sim, _ = B.build_kolmogorov_precursor(p)
         return sim, p["precursor_T"]
+    elseif case == "kolmogorov_growing"
+        # The growth continuation of the driver: the precursor to precursor_T
+        # (its checkpoint in a temporary directory), then the continuation with
+        # the inserted solid. The precursor is part of the build.
+        B = _bm(:KolmogorovFlowBenchmark)
+        U = _utilities()
+        p = B.kolmogorov_parameters()
+        _apply!(p, overrides)
+        p["N"] = N
+        p["control"] = "growing"
+        precursor, _ = B.build_kolmogorov_precursor(p)
+        # In segments of series_interval, as the driver's run_segment!: the
+        # controller divides each segment into equal steps, so the segments
+        # fix the step sequence.
+        while precursor.controller.t < p["precursor_T"]
+            target = min(p["precursor_T"], precursor.controller.t + p["series_interval"])
+            status, message = U.advance!(precursor, target)
+            status === :completed || error("precursor: $message")
+        end
+        checkpoint = U.save_checkpoint(joinpath(mktempdir(), "checkpoint"), precursor; label="precursor")
+        sim = B.build_kolmogorov_continuation(p, checkpoint)
+        B.insert_solid!(sim, p)
+        return sim, sim.controller.t + p["continuation_T"]
     end
     throw(ArgumentError("unknown case $case; cases: $(join(CASES, ", "))"))
 end
@@ -246,10 +234,9 @@ function run_steps!(sim, T_end::Real, steps::Integer; on_step=(s, r, dt) -> noth
 end
 
 """Compile the code paths of `case` on a small grid (two accepted steps)."""
-function warm_up!(case, N_warm; total_steps=1024, overrides=String[], scheme_options=(;))
+function warm_up!(case, N_warm; total_steps=1024, overrides=String[])
     t = @elapsed begin
-        sim, T_end = build_case(case, N_warm; total_steps=total_steps, overrides=overrides,
-                                scheme_options=scheme_options)
+        sim, T_end = build_case(case, N_warm; total_steps=total_steps, overrides=overrides)
         run_steps!(sim, T_end, 2)
     end
     return t

@@ -272,3 +272,51 @@ end
         @test fresh.controller.t === 0.0
     end
 end
+
+@testset "Solver options: selection, hash, manifests and checkpoints" begin
+    L = LidDrivenCavityBenchmark
+    K = KolmogorovFlowBenchmark
+    p = L.lid_driven_cavity_parameters()
+    @test GB.solver_options(p) == Dict("factorization_reuse" => "full", "closed_saddle_solver" => "bordered",
+                                       "equal_viscosity" => "harmonic")
+    hash = GB.parameter_hash(p)
+    GB.apply_overrides!(p, ["--closed_saddle_solver=pinned", "--factorization_reuse=none", "--equal_viscosity=constant"])
+    @test GB.parameter_hash(p) == hash                          # numerical options are not hashed
+    @test GB.solver_scheme_keywords(p) == (factorization_reuse=:none, closed_saddle_solver=:pinned)
+    @test !any(haskey(GB.parameters_dict(p), name) for name in GB.SOLVER_OPTION_NAMES)
+    @test GB.phase_viscosity_model(p, 0.01, 0.01) isa ConstantViscosity
+    @test GB.phase_viscosity_model(p, 0.01, 0.02) isa HarmonicPhaseViscosity
+    p["equal_viscosity"] = :harmonic
+    @test GB.phase_viscosity_model(p, 0.01, 0.01) isa HarmonicPhaseViscosity
+    p["closed_saddle_solver"] = :dense
+    @test_throws ArgumentError GB.solver_scheme_keywords(p)
+    p["closed_saddle_solver"] = :pinned
+    p["N"] = 8
+    sim, _ = L.build_lid_driven_cavity(p)
+    scheme = sim.context.numerics.scheme
+    @test scheme.closed_saddle_solver === :pinned && scheme.factorization_reuse === :none
+    mktempdir() do dir
+        m = TOML.parsefile(GB.write_run_manifest(joinpath(dir, "manifest.toml"), p))
+        @test m["provenance"]["solver_options"]["closed_saddle_solver"] == "pinned"
+        defaults = deepcopy(p)
+        defaults["closed_saddle_solver"] = :bordered
+        defaults["factorization_reuse"] = :full
+        @test m["parameter_hash"] == GB.parameter_hash(defaults) && !haskey(m["parameters"], "closed_saddle_solver")
+        index = GB.save_checkpoint(joinpath(dir, "checkpoint"), sim)
+        @test TOML.parsefile(index)["metadata"]["solver_options"]["factorization_reuse"] == "none"
+        # A checkpoint continues with other solver options (the hash is that of the physics).
+        q = deepcopy(p)
+        q["closed_saddle_solver"] = :bordered
+        other, _ = L.build_lid_driven_cavity(q)
+        @test GB.load_checkpoint!(other, index) === other
+    end
+    # Cases without the option, and the precursor of the Kolmogorov flow, which
+    # inherits the options of its case.
+    @test GB.solver_options(GB.CaseParameters("plain", 1, ["N" => 4]))["closed_saddle_solver"] == "bordered"
+    k = K.kolmogorov_parameters()
+    precursor_hash = GB.parameter_hash(K.precursor_parameters(k))
+    GB.apply_overrides!(k, ["--factorization_reuse=numeric", "--equal_viscosity=constant"])
+    @test GB.parameter_hash(K.precursor_parameters(k)) == precursor_hash
+    @test GB.solver_options(K.precursor_parameters(k))["factorization_reuse"] == "numeric"
+    @test GB.solver_options(K.precursor_parameters(k))["equal_viscosity"] == "constant"
+end

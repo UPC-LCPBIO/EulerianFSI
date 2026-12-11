@@ -159,7 +159,8 @@ among their targets, so that a step ends there. The temporal study uses `tempora
 `[0, temporal_T]`, and `t_r` must be a step endpoint of every run and of the
 reference (the driver checks it).
 """
-open_cavity_parameters() = CaseParameters("open_cavity", 1, vcat(physical_parameters(), numerical_parameters()))
+open_cavity_parameters() = CaseParameters("open_cavity", 1, vcat(physical_parameters(), numerical_parameters(),
+                        solver_option_parameters(equal_viscosity=true)))
 
 # ==============================================================================
 # 3. Computational domain and mesh
@@ -241,7 +242,7 @@ function open_cavity_models(p::CaseParameters, N::Integer)
     return FSIModels(
         growth_source=SaturatingResourceGrowth(open_cavity_growth_rate(p), p["K_G"]),
         resource_consumption=SaturatingResourceConsumption(p["Da_c"], p["K_C"]),
-        viscosity=HarmonicPhaseViscosity(1 / p["Re"], p["Lambda_mu"] / p["Re"]),
+        viscosity=phase_viscosity_model(p, 1 / p["Re"], p["Lambda_mu"] / p["Re"]),
         diffusivity=ConstantDiffusivity(1 / p["Pe"]),
         elastic_stress=LinearInternalTensorStress(1 / p["Ca"]),
         phase_field_method=phase_field_method(p, N),
@@ -258,7 +259,7 @@ phase_field_method(p::CaseParameters, N::Integer) = PirozzoliUWCDIPhaseField(N; 
 """StructurePreservingPredictorCorrector on the partially open cavity."""
 open_cavity_scheme(p::CaseParameters, settings::ControllerSettings) =
     StructurePreservingPredictorCorrector(boundary=open_cavity_boundary(p), cfl_max=p["cfl_max"],
-                                          max_rejections=settings.max_rejections)
+                                          max_rejections=settings.max_rejections; solver_scheme_keywords(p)...)
 
 # ==============================================================================
 # 8. Time integration

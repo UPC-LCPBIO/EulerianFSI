@@ -22,7 +22,7 @@ include(joinpath(@__DIR__, "PerformanceHarness.jl"))
 using .PerformanceHarness
 using Printf
 
-const HARNESS_OPTIONS = ("closed_saddle_solver", "mode", "case", "N", "steps", "total_steps", "blas_threads", "tree", "out", "a", "b",
+const HARNESS_OPTIONS = ("mode", "case", "N", "steps", "total_steps", "blas_threads", "tree", "out", "a", "b",
                          "results", "restart_at", "label")
 
 function dump_mode(options, overrides)
@@ -33,16 +33,14 @@ function dump_mode(options, overrides)
     restart_at = option(options, "restart_at", 0)
     out = abspath(options["out"])
     configure_threads!(options)
-    sim, T_end = build_case(case, N; total_steps=total_steps, overrides=overrides,
-                            scheme_options=scheme_options(options))
+    sim, T_end = build_case(case, N; total_steps=total_steps, overrides=overrides)
     reports = Any[]
     if 0 < restart_at < steps
         first = run_steps!(sim, T_end, restart_at)
         append!(reports, first.reports)
         U = Base.invokelatest(getfield, Main, :BenchmarkUtilities)
         index = U.save_checkpoint(joinpath(out, "checkpoint"), sim; label="restart")
-        sim, T_end = build_case(case, N; total_steps=total_steps, overrides=overrides,
-                            scheme_options=scheme_options(options))
+        sim, T_end = build_case(case, N; total_steps=total_steps, overrides=overrides)
         U.load_checkpoint!(sim, index)
         rest = run_steps!(sim, T_end, steps - restart_at)
         append!(reports, rest.reports)

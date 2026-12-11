@@ -94,7 +94,7 @@ number of equal steps over `[0, T]` (no Courant target, no retries); `grids`
 and `step_counts` list the runs of a variant.
 """
 homogeneous_expansion_parameters() =
-    CaseParameters("homogeneous_expansion", 1, vcat(physical_parameters(), numerical_parameters()))
+    CaseParameters("homogeneous_expansion", 1, vcat(physical_parameters(), numerical_parameters(), solver_option_parameters()))
 
 # ==============================================================================
 # 3. Computational domain and mesh

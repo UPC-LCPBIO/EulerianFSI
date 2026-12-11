@@ -138,7 +138,8 @@ for which the laminar solution is `u = (sin(2 pi n y), 0)` with constant
 pressure. The smoke defaults are far below the resolutions and windows of a
 development study.
 """
-kolmogorov_parameters() = CaseParameters("kolmogorov_strip", 1, vcat(physical_parameters(), numerical_parameters()))
+kolmogorov_parameters() = CaseParameters("kolmogorov_strip", 1, vcat(physical_parameters(), numerical_parameters(),
+                                                                    solver_option_parameters(equal_viscosity=true)))
 
 # ==============================================================================
 # 3. Computational domain and mesh
@@ -248,7 +249,7 @@ function kolmogorov_models(p::CaseParameters; growth_rate::Real, elastic::Bool=t
     return FSIModels(
         growth_source=SaturatingResourceGrowth(growth_rate, p["K_G"]),
         resource_consumption=SaturatingResourceConsumption(p["Da_c"], p["K_C"]),
-        viscosity=HarmonicPhaseViscosity(1 / p["Re"], p["Lambda_mu"] / p["Re"]),
+        viscosity=phase_viscosity_model(p, 1 / p["Re"], p["Lambda_mu"] / p["Re"]),
         diffusivity=HarmonicPhaseDiffusivity(1 / p["Pe"], p["Lambda_D"] / p["Pe"]),
         elastic_stress=LinearInternalTensorStress(1 / p["Ca"]),
         phase_field_method=phase_field_method(p, N),
@@ -320,6 +321,9 @@ so that the parameters and hashes of the complete precursor are unchanged.
 function precursor_parameters(p::CaseParameters)
     entries = Pair{String,Any}[k => p[k] for k in PRECURSOR_KEYS]
     precursor_fluid_only(p) && push!(entries, "precursor_model" => p["precursor_model"])
+    for name in SOLVER_OPTION_NAMES          # not hashed: carried to the precursor's scheme and models
+        haskey(p.values, name) && push!(entries, name => p[name])
+    end
     return CaseParameters("kolmogorov_strip_precursor", 1, entries)
 end
 
