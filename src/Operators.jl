@@ -11,6 +11,8 @@ export AffineOperator,
        ScalarDifferentialOperators,
        VelocityGradientOperators,
        build_scalar_differential_operators,
+       ScalarOperatorMemo,
+       memoized_scalar_operators,
        build_diffusion_operator,
        build_velocity_gradient_operators,
        build_viscous_operator,
@@ -392,15 +394,90 @@ end
 # EXPLICIT SCALAR GRADIENT AND VELOCITY DIVERGENCE
 
 """Evaluate the gradient of a cell-centered scalar field on all MAC faces."""
-function scalar_gradient(field, metrics::MeshMetrics, bc::BoundaryConditionSetup)
+function scalar_gradient(field, metrics::MeshMetrics, bc::BoundaryConditionSetup; memo = nothing)
     _validate_scalar_field(field, metrics, "field")
-    ops = build_scalar_differential_operators(metrics, bc)
+    ops = memoized_scalar_operators(memo, metrics, bc)
 
     gx = ops.gradient_x * vec(field) + ops.gradient_bc_x
     gy = ops.gradient_y * vec(field) + ops.gradient_bc_y
 
     return reshape(gx, metrics.Nx + 1, metrics.Ny),
            reshape(gy, metrics.Nx, metrics.Ny + 1)
+end
+
+"""
+    ScalarOperatorMemo(; capacity=2)
+
+The scalar differential operators ([`build_scalar_differential_operators`](@ref))
+of the last `capacity` pairs `(metrics, bc)`, for callers that evaluate
+gradients repeatedly with the same boundary conditions. A pair is found when
+`metrics` is the same object and `bc` equals the stored copy bitwise (types,
+values and masks); the operators are a deterministic function of the pair,
+so a stored set equals a fresh assembly. The memo owns its copies of the
+conditions and never modifies the stored operators; `deepcopy` gives an
+empty memo. `hits` and `assemblies` count lookups.
+"""
+mutable struct ScalarOperatorMemo
+    capacity::Int
+    metrics::Vector{Any}
+    conditions::Vector{Any}
+    operators::Vector{Any}
+    hits::Int
+    assemblies::Int
+
+    function ScalarOperatorMemo(; capacity::Integer = 2)
+        capacity >= 1 || throw(ArgumentError("capacity must be positive."))
+        return new(Int(capacity), Any[], Any[], Any[], 0, 0)
+    end
+end
+
+Base.deepcopy_internal(memo::ScalarOperatorMemo, ::IdDict) = ScalarOperatorMemo(capacity = memo.capacity)
+
+# Bitwise equality of boundary-condition data: equal types and equal bits of
+# every number (so -0.0 differs from 0.0), element by element in arrays.
+_bitwise_equal(a::Float64, b::Float64) = reinterpret(UInt64, a) == reinterpret(UInt64, b)
+_bitwise_equal(a::Array{Float64}, b::Array{Float64}) =
+    size(a) == size(b) && reinterpret(UInt64, vec(a)) == reinterpret(UInt64, vec(b))
+_bitwise_equal(a::AbstractArray, b::AbstractArray) =
+    typeof(a) == typeof(b) && size(a) == size(b) && all(_bitwise_equal(x, y) for (x, y) in zip(a, b))
+_bitwise_equal(a::Union{Bool,Integer,Symbol,AbstractString,Nothing}, b) = typeof(a) == typeof(b) && a == b
+function _bitwise_equal(a, b)
+    typeof(a) == typeof(b) || return false
+    isbitstype(typeof(a)) && fieldcount(typeof(a)) == 0 && return true
+    for name in fieldnames(typeof(a))
+        _bitwise_equal(getfield(a, name), getfield(b, name)) || return false
+    end
+    return true
+end
+
+"""
+    memoized_scalar_operators(memo, metrics, bc)
+
+`build_scalar_differential_operators(metrics, bc)`, taken from `memo` when it
+holds the pair (see [`ScalarOperatorMemo`](@ref)); with `memo = nothing` a
+fresh assembly.
+"""
+memoized_scalar_operators(::Nothing, metrics::MeshMetrics, bc::BoundaryConditionSetup) =
+    build_scalar_differential_operators(metrics, bc)
+
+function memoized_scalar_operators(memo::ScalarOperatorMemo, metrics::MeshMetrics, bc::BoundaryConditionSetup)
+    for k in eachindex(memo.operators)
+        if memo.metrics[k] === metrics && _bitwise_equal(memo.conditions[k], bc)
+            memo.hits += 1
+            return memo.operators[k]
+        end
+    end
+    operators = build_scalar_differential_operators(metrics, bc)
+    memo.assemblies += 1
+    if length(memo.operators) >= memo.capacity
+        popfirst!(memo.metrics)
+        popfirst!(memo.conditions)
+        popfirst!(memo.operators)
+    end
+    push!(memo.metrics, metrics)
+    push!(memo.conditions, deepcopy(bc))
+    push!(memo.operators, operators)
+    return operators
 end
 
 """Evaluate `∂U/∂x + ∂V/∂y` at cell centers from full staggered velocity arrays."""

@@ -568,11 +568,15 @@ mutable struct PredictorCorrectorWorkspace
     # The last viscous operators, keyed by their viscosities; see
     # `ViscousOperatorMemo`.
     viscous_operators::ViscousOperatorMemo
+    # The scalar differential operators of the phase boundary conditions,
+    # keyed by the conditions; see `ScalarOperatorMemo`.
+    scalar_operators::ScalarOperatorMemo
 end
 
 PredictorCorrectorWorkspace(Nx::Int, Ny::Int) = PredictorCorrectorWorkspace(
     zeros(Nx, Ny), zeros(Nx, Ny), zeros(Nx, Ny), zeros(Nx, Ny), zeros(Nx, Ny),
     zeros(Nx, Ny), zeros(Nx, Ny), false, 0, SparseFactorizationCache(), ViscousOperatorMemo(),
+    ScalarOperatorMemo(),
 )
 
 mutable struct IMEXWorkspace

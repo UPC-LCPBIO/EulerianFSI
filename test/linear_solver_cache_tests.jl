@@ -3,6 +3,8 @@ using LinearAlgebra
 using SparseArrays
 using EulerianFSI
 using EulerianFSI.ClassifiedBoundaryOperators
+using EulerianFSI.Operators: build_scalar_differential_operators, ScalarOperatorMemo, memoized_scalar_operators,
+                             scalar_gradient
 
 # Reuse of sparse factorizations (`SparseFactorizationCache`) and the
 # `factorization_reuse` option of StructurePreservingPredictorCorrector. The
@@ -157,7 +159,11 @@ end
         @test _bitwise(bits_of(solve(L, b, gamma)), bits_of(reference(L, b, gamma)))
     end
     s = factorization_cache_statistics(cache)
-    @test (s.solves, s.reuses, s.factorizations) == (7, 3, 4)
+    # Three consecutive changes made the role volatile: its numeric factors
+    # were freed after each solve, so the final repetition recomputes them
+    # once from the stored matrix (a reuse that costs a factorization).
+    @test (s.solves, s.reuses, s.factorizations) == (7, 3, 5)
+    @test s.numeric_releases == 2
     # A modified operator with the same pattern is not taken for the stored one.
     L4 = copy(L2); nonzeros(L4)[1] *= 2
     @test _bitwise(bits_of(solve(L4, 0.005, 0.02)), bits_of(reference(L4, 0.005, 0.02)))
@@ -205,6 +211,102 @@ function _same_trajectory(a, b)
         same &= isequal(ra.ledger, rb.ledger)
     end
     return same
+end
+
+@testset "Factorization memory: numeric factors of changing matrices and released entries" begin
+    n = 60
+    K = [_cache_test_matrix(n; seed=k) for k in 1:4]           # one pattern, four value sets
+    rhs = collect(range(-1.0, 2.0; length=n))
+    reference(A) = lu(A) \ rhs
+    for mode in (:full, :numeric)
+        cache = SparseFactorizationCache(mode=mode)
+        stats() = factorization_cache_statistics(cache)
+        @test _bitwise(cached_sparse_solve(cache, :a, K[1], rhs), reference(K[1]))
+        @test stats().roles_with_numeric == [:a]                 # one change: kept
+        @test _bitwise(cached_sparse_solve(cache, :a, K[2], rhs), reference(K[2]))
+        @test stats().roles_with_numeric == Symbol[]             # two changes: freed after the solve
+        @test stats().roles == [:a]                              # the symbolic analysis and the key remain
+        bytes_released = stats().factor_bytes
+        @test _bitwise(cached_sparse_solve(cache, :a, K[3], rhs), reference(K[3]))
+        @test stats().numeric_releases == 2
+        # The matrix repeats: the numeric factors are recomputed once from the
+        # stored copy, then kept and reused.
+        before = stats()
+        @test _bitwise(cached_sparse_solve(cache, :a, copy(K[3]), rhs), reference(K[3]))
+        after = stats()
+        @test (after.reuses, after.factorizations) == (before.reuses + 1, before.factorizations + 1)
+        @test after.roles_with_numeric == [:a]
+        @test after.factor_bytes > bytes_released
+        @test _bitwise(cached_sparse_solve(cache, :a, K[3], rhs), reference(K[3]))
+        @test stats().factorizations == after.factorizations     # a plain reuse
+        @test stats().numeric_releases == 2
+        @test _bitwise(cached_sparse_solve(cache, :a, K[4], rhs), reference(K[4]))
+        @test stats().roles_with_numeric == [:a]                 # one change after a reuse: kept
+        # An explicitly released entry is gone; the next solve factorizes anew.
+        release_factorization!(cache, :a)
+        @test isempty(stats().roles)
+        @test _bitwise(cached_sparse_solve(cache, :a, K[4], rhs), reference(K[4]))
+        release_factorization!(cache, :absent)
+        release_factorization!(nothing, :a)
+    end
+
+    # Saddle systems: a role whose operator changes keeps no numeric factors
+    # between solves, and every solution equals the uncached one bitwise.
+    c = _reg_configuration(:closed_cavity)
+    context = build_imex_context(c.metrics, c.models;
+                                 numerics=IMEXNumerics(scheme=StructurePreservingPredictorCorrector(boundary=c.boundary)))
+    ops = context.scheme_operators
+    Nx, Ny = c.metrics.Nx, c.metrics.Ny
+    r = [0.1 * cos(k) for k in 1:ops.nfree]
+    g = zeros(length(ops.cell_volume))
+    bits_of(x) = vcat(x.u, x.p, [x.multiplier])
+    for closed in (:bordered, :pinned)
+        cache = SparseFactorizationCache()
+        for k in 1:4
+            L = build_classified_viscous_operator(ops, [0.05 + 0.01k * sin(i + 2j) for i in 1:Nx, j in 1:Ny])
+            x = solve_classified_saddle(ops, L, 0.01, 0.01, r, g; factorizations=cache, role=:s, closed_solver=closed)
+            @test _bitwise(bits_of(x), bits_of(solve_classified_saddle(ops, L, 0.01, 0.01, r, g; closed_solver=closed)))
+            @test factorization_cache_statistics(cache).roles_with_numeric == (k == 1 ? [:s] : Symbol[])
+        end
+    end
+
+    # The compatible projection of the initial velocity keeps no factorization.
+    run = _cache_run(:closed_cavity, :full; steps=1)
+    @test !(:compatible in factorization_cache_statistics(run.work.predictor_corrector.factorizations).roles)
+end
+
+@testset "Scalar operator memo of the phase boundary conditions" begin
+    c = _reg_configuration(:closed_cavity)
+    metrics = c.metrics
+    Nx, Ny = metrics.Nx, metrics.Ny
+    bc() = BoundaryConditionSetup(Neumann(0.0), Neumann(0.0), Neumann(0.0), Neumann(0.0))
+    same(A, B) = A.colptr == B.colptr && A.rowval == B.rowval && _bitwise(A.nzval, B.nzval)
+    fresh = build_scalar_differential_operators(metrics, bc())
+    memo = ScalarOperatorMemo()
+    ops1 = memoized_scalar_operators(memo, metrics, bc())
+    @test same(ops1.gradient_x, fresh.gradient_x) && same(ops1.gradient_y, fresh.gradient_y)
+    @test _bitwise(ops1.gradient_bc_x, fresh.gradient_bc_x) && _bitwise(ops1.gradient_bc_y, fresh.gradient_bc_y)
+    @test memoized_scalar_operators(memo, metrics, bc()) === ops1          # equal conditions, new object
+    other = BoundaryConditionSetup(Neumann(-0.0), Neumann(0.0), Neumann(0.0), Neumann(0.0))
+    @test memoized_scalar_operators(memo, metrics, other) !== ops1        # -0.0 is another key
+    third = BoundaryConditionSetup(Neumann(0.0), Neumann(0.0), Neumann(0.0), Dirichlet(0.5))
+    memoized_scalar_operators(memo, metrics, third)                       # evicts the first (capacity 2)
+    @test memoized_scalar_operators(memo, metrics, bc()) !== ops1
+    @test (memo.hits, memo.assemblies) == (1, 4)
+    @test memoized_scalar_operators(nothing, metrics, bc()) !== ops1
+    @test isempty(deepcopy(memo).operators)
+    phi = [0.5 + 0.4 * tanh(4 * (i - Nx / 2) / Nx) * cos(j / 3) for i in 1:Nx, j in 1:Ny]
+    gx, gy = scalar_gradient(phi, metrics, third)
+    mx, my = scalar_gradient(phi, metrics, third; memo=memo)
+    @test _bitwise(gx, mx) && _bitwise(gy, my)
+
+    # In a run the operators of the phase conditions are assembled once per
+    # distinct set of conditions, and the trajectory is that of the reference
+    # path (`factorization_reuse = :none`, no memo).
+    run = _cache_run(:closed_cavity, :full)
+    scalar = run.work.predictor_corrector.scalar_operators
+    @test scalar.assemblies == 1 && scalar.hits > 0
+    @test _same_trajectory(run, _cache_run(:closed_cavity, :none))
 end
 
 @testset "Factorization reuse: trajectories bitwise equal to fresh factorizations" begin

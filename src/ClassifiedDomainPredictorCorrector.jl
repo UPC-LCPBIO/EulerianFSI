@@ -280,7 +280,7 @@ the convection and the velocity gradient, and the same opening samples enter
 the donors of the transport, the resource operator and the traction load.
 """
 function _pc_freeze(boundary::ClassifiedDomainBoundaryData, phi, psi_p, psi_q, resource, U, V, t::Float64,
-                    context::IMEXContext; viscous = nothing, viscous_memo = nothing)
+                    context::IMEXContext; viscous = nothing, viscous_memo = nothing, scalar_memo = nothing)
     metrics = context.metrics
     models = context.models
     ops = context.scheme_operators
@@ -293,7 +293,8 @@ function _pc_freeze(boundary::ClassifiedDomainBoundaryData, phi, psi_p, psi_q, r
     growth_source!(G, models.growth_source, phi, resource)
     divergence_u = divergence(U, V, metrics)
 
-    R = phase_field_rhs(models.phase_field_method, U, V, phi, divergence_u, metrics, bc_phi)
+    R = phase_field_rhs(models.phase_field_method, U, V, phi, divergence_u, metrics, bc_phi;
+                        scalar_operators = scalar_memo)
 
     # The log tensor: transport and exact kinematics, or no tendency in the
     # fluid-only configuration (Psi = 0 throughout).

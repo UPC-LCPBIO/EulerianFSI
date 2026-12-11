@@ -371,9 +371,14 @@ projection settings of `IMEXNumerics` are not used.
 
 Factorizations. The factorizations are kept in the `SparseFactorizationCache`
 of the workspace, one entry per system (the two saddle-point systems, the
-two resource systems, the diagnostic pressure and the initial projection),
-and an entry is reused only for a matrix that equals its stored copy
-bitwise. `factorization_reuse` selects `:full` (the default: reuse, and
+two resource systems and the diagnostic pressure; the factorization of the
+initial projection is released after use), and an entry is reused only for
+a matrix that equals its stored copy bitwise. A system whose matrix changes
+from step to step keeps only its symbolic analysis between solves (see
+`SparseFactorizationCache`). With the factorizations, the scheme memoizes the
+viscous operators and the scalar differential operators of the phase
+boundary conditions of the workspace (`ViscousOperatorMemo`,
+`ScalarOperatorMemo`). `factorization_reuse` selects `:full` (the default: reuse, and
 refactorization of a matrix with an unchanged sparsity pattern with the
 stored symbolic analysis), `:numeric` (reuse of identical matrices only) or
 `:none` (a fresh factorization for every solve). The cache holds no state of
@@ -970,9 +975,9 @@ All frozen quantities of one evaluation at the state
 at `t`.
 """
 _pc_freeze(phi, psi_p, psi_q, resource, U, V, t::Float64, context::IMEXContext; viscous = nothing,
-           viscous_memo = nothing) =
+           viscous_memo = nothing, scalar_memo = nothing) =
     _pc_freeze(_pc_boundary(context), phi, psi_p, psi_q, resource, U, V, t, context; viscous = viscous,
-               viscous_memo = viscous_memo)
+               viscous_memo = viscous_memo, scalar_memo = scalar_memo)
 
 function _pc_growth(phi, resource, context::IMEXContext)
     G = zeros(Float64, size(phi))
@@ -1143,6 +1148,7 @@ function _integrate_step_predictor_corrector!(
     # The viscous operators are memoized with the factorizations (not with
     # factorization_reuse = :none, the reference path).
     viscous_memo = factorizations === nothing ? nothing : pc.viscous_operators
+    scalar_memo = factorizations === nothing ? nothing : pc.scalar_operators
     Nx, Ny = metrics.Nx, metrics.Ny
     volume = ops.cell_volume
 
@@ -1164,7 +1170,8 @@ function _integrate_step_predictor_corrector!(
     V_n = copy(state.V)
 
     # Evaluation at (Y^n, t^n).
-    Fn = _pc_freeze(phi_n, psi_p_n, psi_q_n, c_n, U_n, V_n, t, context; viscous_memo = viscous_memo)
+    Fn = _pc_freeze(phi_n, psi_p_n, psi_q_n, c_n, U_n, V_n, t, context; viscous_memo = viscous_memo,
+                    scalar_memo = scalar_memo)
     initial_constraint = _pc_check_compatible(Fn.divergence, Fn.G, context)
 
     # Predictor.
@@ -1205,7 +1212,8 @@ function _integrate_step_predictor_corrector!(
     t1 = t + dt
     # The viscosity and viscous operator of phi~ were evaluated for the
     # predictor; the freeze reuses them instead of evaluating them again.
-    Ft = _pc_freeze(phi_t, psi_p_t, psi_q_t, c_t, U_t, V_t, t1, context; viscous = (nu = nu_t, L = L_t))
+    Ft = _pc_freeze(phi_t, psi_p_t, psi_q_t, c_t, U_t, V_t, t1, context; viscous = (nu = nu_t, L = L_t),
+                    scalar_memo = scalar_memo)
 
     # Corrector: material part.
     phi_1 = phi_n .+ (0.5 * dt) .* (Fn.R .+ Ft.R)
@@ -1350,9 +1358,13 @@ function _make_velocity_compatible_predictor_corrector!(state::FSIState, context
     u_init = _pc_velocity_vector(ops, state.U, state.V)
     n = length(u_init)
     zero_operator = spzeros(Float64, n, n)
+    factorizations = _pc_factorizations(context.numerics.scheme, work.predictor_corrector)
     u0, _ = _pc_saddle_solve(ops, zero_operator, 0.0, 1.0, u_init, _pc_constraint(G, ops, b);
-                             factorizations = _pc_factorizations(context.numerics.scheme, work.predictor_corrector),
-                             role = :compatible, closed_solver = context.numerics.scheme.closed_saddle_solver)
+                             factorizations = factorizations, role = :compatible,
+                             closed_solver = context.numerics.scheme.closed_saddle_solver)
+    # The projection is done once (at the start and at an insertion of the
+    # solid); its factorization is not kept between them.
+    release_factorization!(factorizations, :compatible)
     _pc_velocity_arrays!(state.U, state.V, ops, u0, b)
     return (constraint_linf = maximum(abs, divergence(state.U, state.V, metrics) .- G),)
 end

@@ -99,6 +99,7 @@ export ClassifiedMACGeometry,
        SparseFactorizationCache,
        factorization_cache_statistics,
        empty_factorization_cache!,
+       release_factorization!,
        cached_sparse_solve,
        ViscousOperatorMemo,
        memoized_viscous_operator,
@@ -1067,7 +1068,7 @@ const _UMFPACK_SYMBOLIC_SIZE = 14
 const _UMFPACK_NUMERIC_SIZE = 40
 
 raw"""
-    SparseFactorizationCache(; mode = :full)
+    SparseFactorizationCache(; mode = :full, release_after = 2)
 
 Sparse LU factorizations of the systems solved by one simulation, one entry
 per role (for example the predictor and corrector saddle systems, the two
@@ -1097,32 +1098,52 @@ Modes:
   entries, and therefore that this gives the factors of `lu(K)`, is an
   observed property verified by the tests, not a documented guarantee.
 
+Memory. A role whose matrix changed at `release_after` consecutive
+factorizations (for example the saddle systems with a variable viscosity)
+keeps only its symbolic analysis and its matrix copy between solves: its numeric factors are
+freed as soon as the solve that needed them is done. If its matrix then
+repeats, the numeric factors are recomputed once from the stored copy, with
+the stored symbolic analysis (`:full`) or afresh (`:numeric`), and the role
+keeps them while the matrix repeats. Before a factorization replaces an
+entry, the numeric factors of the replaced one are freed, so that two
+numeric factorizations of a role never coexist. None of this changes a
+result: every solve uses the factors of its own matrix.
+
 `deepcopy` returns an empty cache with the same mode: the factorizations hold
 C memory that `deepcopy` cannot duplicate. The counters are reported by
 [`factorization_cache_statistics`](@ref).
 """
 mutable struct SparseFactorizationCache
     mode::Symbol
+    # Consecutive changes of a role's matrix after which its numeric factors
+    # are freed between solves (`typemax(Int)`: never).
+    release_after::Int
     matrices::Dict{Symbol,SparseMatrixCSC{Float64,Int}}
     factorizations::Dict{Symbol,_UmfpackLU}
     # The data (L, b, gamma, kind) a saddle entry was assembled from, if it
     # was assembled by `solve_classified_saddle`; see `_saddle_source_matches`.
     sources::Dict{Symbol,Tuple{SparseMatrixCSC{Float64,Int},UInt64,UInt64,Symbol}}
+    # Consecutive factorizations of a changed matrix, per role (0 after a reuse).
+    misses::Dict{Symbol,Int}
     solves::Int
     reuses::Int
     factorizations_computed::Int
     symbolic_reuses::Int
+    numeric_releases::Int
 
-    function SparseFactorizationCache(; mode::Symbol = :full)
+    function SparseFactorizationCache(; mode::Symbol = :full, release_after::Integer = 2)
         mode in (:none, :numeric, :full) || throw(ArgumentError(
             "mode must be :none, :numeric or :full; got :$mode."
         ))
-        return new(mode, Dict{Symbol,SparseMatrixCSC{Float64,Int}}(), Dict{Symbol,_UmfpackLU}(),
-                   Dict{Symbol,Tuple{SparseMatrixCSC{Float64,Int},UInt64,UInt64,Symbol}}(), 0, 0, 0, 0)
+        release_after >= 1 || throw(ArgumentError("release_after must be positive."))
+        return new(mode, Int(release_after), Dict{Symbol,SparseMatrixCSC{Float64,Int}}(), Dict{Symbol,_UmfpackLU}(),
+                   Dict{Symbol,Tuple{SparseMatrixCSC{Float64,Int},UInt64,UInt64,Symbol}}(), Dict{Symbol,Int}(),
+                   0, 0, 0, 0, 0)
     end
 end
 
-Base.deepcopy_internal(cache::SparseFactorizationCache, ::IdDict) = SparseFactorizationCache(mode = cache.mode)
+Base.deepcopy_internal(cache::SparseFactorizationCache, ::IdDict) =
+    SparseFactorizationCache(mode = cache.mode, release_after = cache.release_after)
 
 """
     factorization_cache_statistics(cache) -> NamedTuple
@@ -1137,14 +1158,17 @@ function factorization_cache_statistics(cache::SparseFactorizationCache)
     factor_bytes = 0.0
     for F in values(cache.factorizations)
         unit = F.info[_UMFPACK_SIZE_OF_UNIT + 1]
-        sizes = F.info[_UMFPACK_NUMERIC_SIZE + 1] + F.info[_UMFPACK_SYMBOLIC_SIZE + 1]
+        numeric = _numeric_present(F) ? F.info[_UMFPACK_NUMERIC_SIZE + 1] : 0.0
+        sizes = numeric + F.info[_UMFPACK_SYMBOLIC_SIZE + 1]
         isfinite(unit * sizes) && sizes > 0 && (factor_bytes += unit * sizes)
     end
     matrix_bytes = sum((sizeof(K.colptr) + sizeof(K.rowval) + sizeof(K.nzval) for K in values(cache.matrices)); init = 0)
     return (
         mode = cache.mode, solves = cache.solves, reuses = cache.reuses,
         factorizations = cache.factorizations_computed, symbolic_reuses = cache.symbolic_reuses,
+        numeric_releases = cache.numeric_releases,
         roles = sort!(collect(keys(cache.factorizations))),
+        roles_with_numeric = sort!([role for (role, F) in cache.factorizations if _numeric_present(F)]),
         factor_bytes = factor_bytes, matrix_bytes = matrix_bytes,
     )
 end
@@ -1162,7 +1186,26 @@ function empty_factorization_cache!(cache::SparseFactorizationCache)
     empty!(cache.factorizations)
     empty!(cache.matrices)
     empty!(cache.sources)
+    empty!(cache.misses)
     return cache
+end
+
+"""
+    release_factorization!(cache, role)
+
+Remove the entry `role` (its factorization is freed immediately), for a
+system that will not be solved again, such as the compatible projection of
+the initial velocity. Without such an entry nothing happens.
+"""
+release_factorization!(::Nothing, role::Symbol) = nothing
+
+function release_factorization!(cache::SparseFactorizationCache, role::Symbol)
+    F = pop!(cache.factorizations, role, nothing)
+    F === nothing || _release!(F)
+    pop!(cache.matrices, role, nothing)
+    pop!(cache.sources, role, nothing)
+    pop!(cache.misses, role, nothing)
+    return nothing
 end
 
 # The cache is the only owner of its factorizations, so their UMFPACK objects
@@ -1171,6 +1214,48 @@ end
 function _release!(F::_UmfpackLU)
     finalize(F.numeric)
     finalize(F.symbolic)
+    return nothing
+end
+
+_numeric_present(F::_UmfpackLU) = F.numeric.p != C_NULL
+
+# The stored factorization of `role`, whose matrix has just been found equal
+# to the requested one. If its numeric factors were released, they are
+# recomputed from the stored matrix copy.
+function _stored_factorization!(cache::SparseFactorizationCache, role::Symbol)
+    F = cache.factorizations[role]
+    cache.misses[role] = 0
+    _numeric_present(F) && return F
+    K = cache.matrices[role]
+    if cache.mode === :full
+        try
+            lu!(F, K; reuse_symbolic = true)
+        catch
+            release_factorization!(cache, role)
+            rethrow()
+        end
+        cache.symbolic_reuses += 1
+    else
+        _release!(F)
+        F = lu(K)
+        cache.factorizations[role] = F
+    end
+    cache.factorizations_computed += 1
+    return F
+end
+
+# After the solves of `role`: a role whose matrix changed at its last
+# `release_after` factorizations frees its numeric factors (keeping the
+# symbolic analysis and the matrix copy), since its next matrix will most
+# likely differ.
+_finish_use!(::Nothing, role::Symbol) = nothing
+
+function _finish_use!(cache::SparseFactorizationCache, role::Symbol)
+    F = get(cache.factorizations, role, nothing)
+    if F !== nothing && get(cache.misses, role, 0) >= cache.release_after && _numeric_present(F)
+        finalize(F.numeric)
+        cache.numeric_releases += 1
+    end
     return nothing
 end
 
@@ -1197,8 +1282,11 @@ raw"""
 entry `role` of `cache` (see [`SparseFactorizationCache`](@ref)). With
 `cache = nothing` it is `lu(K) \ rhs`.
 """
-cached_sparse_solve(cache, role::Symbol, K::SparseMatrixCSC{Float64,Int}, rhs::AbstractVector{Float64}) =
-    _cached_factorization(cache, role, K) \ rhs
+function cached_sparse_solve(cache, role::Symbol, K::SparseMatrixCSC{Float64,Int}, rhs::AbstractVector{Float64})
+    x = _cached_factorization(cache, role, K) \ rhs
+    _finish_use!(cache, role)
+    return x
+end
 
 # The factorization of `K`: fresh without a cache (or in mode :none), else
 # reused from or stored in the entry `role`. Every call counts one solve.
@@ -1213,16 +1301,21 @@ function _cached_factorization(cache::SparseFactorizationCache, role::Symbol, K:
     stored = get(cache.matrices, role, nothing)
     if stored !== nothing && _same_matrix(stored, K)
         cache.reuses += 1
-        return cache.factorizations[role]
+        return _stored_factorization!(cache, role)
     end
     # Remove the entry before anything else: a failure below leaves the role
     # empty, never holding a factorization of another matrix.
     previous = pop!(cache.factorizations, role, nothing)
     pop!(cache.matrices, role, nothing)
     pop!(cache.sources, role, nothing)
+    misses = get(cache.misses, role, 0) + 1
+    pop!(cache.misses, role, nothing)
     F = if cache.mode === :full && previous !== nothing && stored !== nothing &&
            _same_pattern(stored, K) && _same_zero_entries(stored, K)
         cache.symbolic_reuses += 1
+        # `lu!` would replace the numeric object and leave the old factors to
+        # the garbage collector; free them first.
+        finalize(previous.numeric)
         try
             lu!(previous, K; reuse_symbolic = true)
         catch
@@ -1236,6 +1329,7 @@ function _cached_factorization(cache::SparseFactorizationCache, role::Symbol, K:
     cache.factorizations_computed += 1
     cache.matrices[role] = copy(K)
     cache.factorizations[role] = F
+    cache.misses[role] = misses
     return F
 end
 
@@ -1266,7 +1360,7 @@ function _assembled_saddle_factorization(build, ops, L, b, gamma, kind::Symbol, 
         if _saddle_source_matches(cache, role, L, b, gamma, kind)
             cache.solves += 1
             cache.reuses += 1
-            return cache.factorizations[role], cache.matrices[role]
+            return _stored_factorization!(cache, role), cache.matrices[role]
         end
         K = build(ops, L, b, gamma)
         F = _cached_factorization(cache, role, K)
@@ -1283,7 +1377,9 @@ function _assembled_saddle_solve(build, ops, L, b, gamma, kind::Symbol, rhs, cac
     L isa SparseMatrixCSC{Float64,Int} && b isa Float64 && gamma isa Float64 && eltype(rhs) === Float64 ||
         return _saddle_solve(build(ops, L, b, gamma), rhs, cache, role)
     F, _ = _assembled_saddle_factorization(build, ops, L, b, gamma, kind, cache, role)
-    return F \ rhs
+    x = F \ rhs
+    _finish_use!(cache, role)
+    return x
 end
 
 # ------------------------------------------------------------------------------
@@ -1332,7 +1428,9 @@ is `x = a - mu b + s c` with `(mu, s)` from the two scalar conditions
 exact arithmetic. One step of iterative refinement with the residual of the
 bordered system follows (always one, so the result does not depend on a
 tolerance); it removes the effect of the conditioning of `A_r` in the
-direction of the null vector.
+direction of the null vector. The derivation (invertibility of `A_r` and of
+the 2×2 system, recovery of the bordered solution, gauge and refinement) is
+in `benchmarks/performance/closed_domain_solver.md`.
 """
 function _pinned_bordered_solve(F, A_r, ops::ClassifiedMACOperators, rhs::AbstractVector{Float64})
     nu, nc = ops.nfree, length(ops.cell_volume)
@@ -1424,6 +1522,7 @@ function solve_classified_saddle(
         F, A_r = _assembled_saddle_factorization(_build_pinned_saddle_matrix, ops, L, b, gamma, :pinned,
                                                  factorizations, role)
         x, mu = _pinned_bordered_solve(F, A_r, ops, vcat(r, vec(g)))
+        _finish_use!(factorizations, role)
         return (u = x[1:nu], p = x[nu + 1:nu + nc], multiplier = mu)
     end
     solution = _assembled_saddle_solve(build_classified_gauged_saddle_matrix, ops, L, b, gamma, :bordered,

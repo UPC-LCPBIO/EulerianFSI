@@ -216,8 +216,8 @@ end
 # Geometry helpers
 
 """Cell-centered gradient from face gradients, consistent with repository geometry."""
-function _center_gradient(field, metrics::MeshMetrics, bc::BoundaryConditionSetup)
-    gx_face, gy_face = scalar_gradient(field, metrics, bc)
+function _center_gradient(field, metrics::MeshMetrics, bc::BoundaryConditionSetup; memo = nothing)
+    gx_face, gy_face = scalar_gradient(field, metrics, bc; memo = memo)
     gx = zeros(Float64, metrics.Nx, metrics.Ny)
     gy = zeros(Float64, metrics.Nx, metrics.Ny)
 
@@ -230,8 +230,8 @@ function _center_gradient(field, metrics::MeshMetrics, bc::BoundaryConditionSetu
     return gx, gy, gx_face, gy_face
 end
 
-function _center_normals(field, metrics, bc, delta_normal)
-    gx, gy, gx_face, gy_face = _center_gradient(field, metrics, bc)
+function _center_normals(field, metrics, bc, delta_normal; memo = nothing)
+    gx, gy, gx_face, gy_face = _center_gradient(field, metrics, bc; memo = memo)
     nx = similar(gx)
     ny = similar(gy)
     d2 = delta_normal^2
@@ -272,8 +272,8 @@ function _face_normal_components_from_centers(nx_c, ny_c, metrics, delta_normal)
     return nx_face, ny_face
 end
 
-function _normal_components_on_faces(field, metrics, bc, delta_normal)
-    nx_c, ny_c, _, _ = _center_normals(field, metrics, bc, delta_normal)
+function _normal_components_on_faces(field, metrics, bc, delta_normal; memo = nothing)
+    nx_c, ny_c, _, _ = _center_normals(field, metrics, bc, delta_normal; memo = memo)
     return _face_normal_components_from_centers(nx_c, ny_c, metrics, delta_normal)
 end
 
@@ -688,7 +688,8 @@ function _uwcdi_fluxes(
     V,
     phi,
     metrics,
-    bc_phi,
+    bc_phi;
+    scalar_operators = nothing,
 )
     Nx, Ny = metrics.Nx, metrics.Ny
     nx_face, ny_face = if model.normal_reconstruction === :standard
@@ -696,7 +697,8 @@ function _uwcdi_fluxes(
             phi,
             metrics,
             bc_phi,
-            model.delta_normal,
+            model.delta_normal;
+            memo = scalar_operators,
         )
     elseif model.normal_reconstruction === :youngs
         _youngs_normal_components_on_faces(
@@ -866,12 +868,13 @@ function phase_field_rhs(
     phi,
     target_divergence,
     metrics::MeshMetrics,
-    bc_phi::BoundaryConditionSetup,
+    bc_phi::BoundaryConditionSetup;
+    scalar_operators = nothing,
 )
     _validate_fields(U, V, phi, metrics)
     _validate_periodicity(metrics, bc_phi)
 
-    fx, fy = _uwcdi_fluxes(model, U, V, phi, metrics, bc_phi)
+    fx, fy = _uwcdi_fluxes(model, U, V, phi, metrics, bc_phi; scalar_operators = scalar_operators)
     S = _source_field(target_divergence, metrics)
     return -divergence(fx, fy, metrics) .+ Float64.(phi) .* S
 end
