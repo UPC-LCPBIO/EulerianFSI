@@ -380,8 +380,9 @@ end
 # ==============================================================================
 
 function _pc_saddle_solve(ops::ClassifiedMACOperators, L, b::Float64, gamma::Float64, r::AbstractVector, g;
-                          factorizations = nothing, role::Symbol = :saddle)
-    solution = solve_classified_saddle(ops, L, b, gamma, r, vec(g); factorizations = factorizations, role = role)
+                          factorizations = nothing, role::Symbol = :saddle, closed_solver::Symbol = :bordered)
+    solution = solve_classified_saddle(ops, L, b, gamma, r, vec(g); factorizations = factorizations, role = role,
+                                       closed_solver = closed_solver)
     return solution.u, Float64(solution.multiplier)
 end
 

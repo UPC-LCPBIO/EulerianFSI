@@ -166,9 +166,11 @@ end
 
 # Trajectory of a regression configuration with a given reuse mode: the final
 # fields, the step reports, the diagnostic pressure and the cache counters.
-function _cache_run(name::Symbol, mode::Symbol; steps=nothing, work=nothing, state=nothing, t0=nothing)
+function _cache_run(name::Symbol, mode::Symbol; steps=nothing, work=nothing, state=nothing, t0=nothing,
+                    closed=:bordered)
     c = _reg_configuration(name)
-    scheme = StructurePreservingPredictorCorrector(boundary=c.boundary, cfl_max=c.cfl_max, factorization_reuse=mode)
+    scheme = StructurePreservingPredictorCorrector(boundary=c.boundary, cfl_max=c.cfl_max, factorization_reuse=mode,
+                                                   closed_saddle_solver=closed)
     context = build_imex_context(c.metrics, c.models; numerics=IMEXNumerics(scheme=scheme))
     if work === nothing
         work = allocate_imex_workspace(c.metrics)
@@ -255,4 +257,49 @@ end
         d = _cache_run(name, :full; steps=c.steps - half, work=fresh, state=c2.state, t0=c2.t)
         @test _same_trajectory(a, d)
     end
+end
+
+@testset "Closed domains: pinned pressure against the bordered system" begin
+    @test_throws ArgumentError StructurePreservingPredictorCorrector(closed_saddle_solver=:dense)
+    @test StructurePreservingPredictorCorrector().closed_saddle_solver === :bordered
+    c = _reg_configuration(:closed_cavity)
+    context = build_imex_context(c.metrics, c.models;
+                                 numerics=IMEXNumerics(scheme=StructurePreservingPredictorCorrector(boundary=c.boundary)))
+    ops = context.scheme_operators
+    Nx, Ny = c.metrics.Nx, c.metrics.Ny
+    W = ops.cell_volume
+    L = build_classified_viscous_operator(ops, [0.05 + 0.02 * cos(i - 2j) for i in 1:Nx, j in 1:Ny])
+    r = [sin(0.3k) for k in 1:ops.nfree]
+    g = [0.1 * cos(0.7k) for k in eachindex(W)]
+    g .-= sum(W .* g) / sum(W)                       # compatible data
+    @test_throws ArgumentError solve_classified_saddle(ops, L, 0.01, 0.01, r, g .+ 1.0; closed_solver=:sometimes)
+    for (b, gamma) in ((0.01, 0.01), (0.005, 0.01), (0.0, 1.0))
+        bordered = solve_classified_saddle(ops, L, b, gamma, r, g)
+        pinned = solve_classified_saddle(ops, L, b, gamma, r, g; closed_solver=:pinned)
+        scale_u = maximum(abs, bordered.u)
+        @test maximum(abs.(pinned.u .- bordered.u)) <= 1e-11 * scale_u
+        @test maximum(abs.(pinned.p .- bordered.p)) <= 1e-11 * maximum(abs, bordered.p)
+        @test abs(sum(W .* pinned.p)) <= 1e-12 * sum(W .* abs.(pinned.p))
+        divergence_scale = maximum(abs.(ops.D) * abs.(pinned.u))
+        @test maximum(abs.(ops.D * pinned.u .- g)) <= 1e-13 * divergence_scale
+        @test abs(pinned.multiplier) <= 1e-13 * max(maximum(abs, g), 1.0)
+        # The momentum rows of the bordered system.
+        momentum = pinned.u .- b .* (L * pinned.u) .+ gamma .* (ops.H * pinned.p) .- r
+        @test maximum(abs, momentum) <= 1e-12 * (maximum(abs, r) + scale_u)
+    end
+    # Incompatible data are refused before any solve, as for the bordered system.
+    @test_throws ArgumentError solve_classified_saddle(ops, L, 0.01, 0.01, r, g .+ 1.0; closed_solver=:pinned)
+
+    # Trajectories: the pinned solve agrees with the bordered one to rounding,
+    # and is bitwise the same with and without reuse of its factorizations.
+    reference = _cache_run(:closed_cavity, :full)
+    pinned_none = _cache_run(:closed_cavity, :none; closed=:pinned)
+    pinned = _cache_run(:closed_cavity, :full; closed=:pinned)
+    @test _same_trajectory(pinned_none, pinned)
+    @test pinned.t == reference.t && length(pinned.reports) == length(reference.reports)
+    for f in (:U, :V, :phi, :resource, :sigma_xx, :sigma_yy, :sigma_xy)
+        a, b = getfield(pinned.state, f), getfield(reference.state, f)
+        @test maximum(abs.(a .- b)) <= 1e-10 * max(maximum(abs, b), 1.0)
+    end
+    @test maximum(abs.(pinned.pressure .- reference.pressure)) <= 1e-9 * maximum(abs, reference.pressure)
 end

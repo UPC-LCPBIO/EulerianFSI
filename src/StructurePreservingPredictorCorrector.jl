@@ -315,7 +315,8 @@ end
 raw"""
     StructurePreservingPredictorCorrector(; boundary=OpenChannelBoundaryData(),
                                           cfl_max=1.0, max_rejections=30,
-                                          fluid_only=false, factorization_reuse=:full)
+                                          fluid_only=false, factorization_reuse=:full,
+                                          closed_saddle_solver=:bordered)
 
 Linearly implicit predictor-corrector for an x-periodic channel
 `[0, Lx] x [0, Ly]` with a no-slip wall `Gamma_0` at `y = 0` and an open
@@ -381,6 +382,14 @@ refactorization with a stored symbolic analysis gives the factors of a
 fresh one is observed, not guaranteed by UMFPACK, and the tests check that
 the three modes give bitwise-equal trajectories in every supported
 configuration.
+
+Closed domains. `closed_saddle_solver` selects the solution of the gauged
+saddle-point systems of a domain without pressure faces: `:bordered` (the
+default) factorizes the bordered matrix, whose dense border makes the
+factorization grow quickly with the grid; `:pinned` factorizes the matrix
+with one pinned pressure and recovers the solution of the bordered system
+from it (see `solve_classified_saddle`). The two agree up to rounding, not
+bitwise; the divergence constraint is met to rounding by both.
 
 Resource source. A prescribed volume source `S_c >= 0`
 (`boundary.resource_source`, zero by default) adds the mass rate `W S_c(t)`
@@ -634,6 +643,7 @@ struct StructurePreservingPredictorCorrector{B<:PredictorCorrectorBoundaryData}
     max_rejections::Int
     fluid_only::Bool
     factorization_reuse::Symbol
+    closed_saddle_solver::Symbol
 
     function StructurePreservingPredictorCorrector(;
         boundary::PredictorCorrectorBoundaryData = OpenChannelBoundaryData(),
@@ -641,6 +651,7 @@ struct StructurePreservingPredictorCorrector{B<:PredictorCorrectorBoundaryData}
         max_rejections::Integer = 30,
         fluid_only::Bool = false,
         factorization_reuse::Symbol = :full,
+        closed_saddle_solver::Symbol = :bordered,
     )
         (isfinite(cfl_max) && 0 < cfl_max <= 1) || throw(ArgumentError(
             "cfl_max must be finite and lie in (0, 1]."
@@ -649,8 +660,11 @@ struct StructurePreservingPredictorCorrector{B<:PredictorCorrectorBoundaryData}
         factorization_reuse in (:none, :numeric, :full) || throw(ArgumentError(
             "factorization_reuse must be :none, :numeric or :full; got :$factorization_reuse."
         ))
+        closed_saddle_solver in (:bordered, :pinned) || throw(ArgumentError(
+            "closed_saddle_solver must be :bordered or :pinned; got :$closed_saddle_solver."
+        ))
         return new{typeof(boundary)}(boundary, Float64(cfl_max), Int(max_rejections), fluid_only,
-                                     factorization_reuse)
+                                     factorization_reuse, closed_saddle_solver)
     end
 end
 
@@ -1172,7 +1186,8 @@ function _integrate_step_predictor_corrector!(
     # Inlet velocities at t^{n+1}, for the constraint of both stages.
     b_1 = _pc_inlet_velocity(boundary, context, t + dt)
     u_t, gauge_t = _pc_saddle_solve(ops, L_t, dt, dt, Fn.u .+ dt .* Fn.E, _pc_constraint(G_t, ops, b_1);
-                                    factorizations = factorizations, role = :predictor)
+                                    factorizations = factorizations, role = :predictor,
+                                    closed_solver = scheme.closed_saddle_solver)
     U_t = zeros(Float64, Nx + 1, Ny)
     V_t = zeros(Float64, Nx, Ny + 1)
     _pc_velocity_arrays!(U_t, V_t, ops, u_t, b_1)
@@ -1206,7 +1221,8 @@ function _integrate_step_predictor_corrector!(
     # Corrector: mechanical part, with the provisional viscous operator.
     G_1 = _pc_growth(phi_1, c_1, context)
     u_1, gauge_1 = _pc_saddle_solve(ops, Ft.L, 0.5 * dt, dt, Fn.u .+ (0.5 * dt) .* (Fn.E .+ Ft.E .+ Fn.Lu),
-                                    _pc_constraint(G_1, ops, b_1); factorizations = factorizations, role = :corrector)
+                                    _pc_constraint(G_1, ops, b_1); factorizations = factorizations, role = :corrector,
+                                    closed_solver = scheme.closed_saddle_solver)
     U_1 = zeros(Float64, Nx + 1, Ny)
     V_1 = zeros(Float64, Nx, Ny + 1)
     _pc_velocity_arrays!(U_1, V_1, ops, u_1, b_1)
@@ -1336,7 +1352,7 @@ function _make_velocity_compatible_predictor_corrector!(state::FSIState, context
     zero_operator = spzeros(Float64, n, n)
     u0, _ = _pc_saddle_solve(ops, zero_operator, 0.0, 1.0, u_init, _pc_constraint(G, ops, b);
                              factorizations = _pc_factorizations(context.numerics.scheme, work.predictor_corrector),
-                             role = :compatible)
+                             role = :compatible, closed_solver = context.numerics.scheme.closed_saddle_solver)
     _pc_velocity_arrays!(state.U, state.V, ops, u0, b)
     return (constraint_linf = maximum(abs, divergence(state.U, state.V, metrics) .- G),)
 end

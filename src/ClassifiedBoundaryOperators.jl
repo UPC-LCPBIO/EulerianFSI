@@ -1105,9 +1105,9 @@ mutable struct SparseFactorizationCache
     mode::Symbol
     matrices::Dict{Symbol,SparseMatrixCSC{Float64,Int}}
     factorizations::Dict{Symbol,_UmfpackLU}
-    # The data (L, b, gamma, gauged) a saddle entry was assembled from, if it
+    # The data (L, b, gamma, kind) a saddle entry was assembled from, if it
     # was assembled by `solve_classified_saddle`; see `_saddle_source_matches`.
-    sources::Dict{Symbol,Tuple{SparseMatrixCSC{Float64,Int},UInt64,UInt64,Bool}}
+    sources::Dict{Symbol,Tuple{SparseMatrixCSC{Float64,Int},UInt64,UInt64,Symbol}}
     solves::Int
     reuses::Int
     factorizations_computed::Int
@@ -1118,7 +1118,7 @@ mutable struct SparseFactorizationCache
             "mode must be :none, :numeric or :full; got :$mode."
         ))
         return new(mode, Dict{Symbol,SparseMatrixCSC{Float64,Int}}(), Dict{Symbol,_UmfpackLU}(),
-                   Dict{Symbol,Tuple{SparseMatrixCSC{Float64,Int},UInt64,UInt64,Bool}}(), 0, 0, 0, 0)
+                   Dict{Symbol,Tuple{SparseMatrixCSC{Float64,Int},UInt64,UInt64,Symbol}}(), 0, 0, 0, 0)
     end
 end
 
@@ -1197,20 +1197,23 @@ raw"""
 entry `role` of `cache` (see [`SparseFactorizationCache`](@ref)). With
 `cache = nothing` it is `lu(K) \ rhs`.
 """
-cached_sparse_solve(::Nothing, role::Symbol, K::SparseMatrixCSC{Float64,Int}, rhs::AbstractVector{Float64}) =
-    lu(K) \ rhs
+cached_sparse_solve(cache, role::Symbol, K::SparseMatrixCSC{Float64,Int}, rhs::AbstractVector{Float64}) =
+    _cached_factorization(cache, role, K) \ rhs
 
-function cached_sparse_solve(cache::SparseFactorizationCache, role::Symbol, K::SparseMatrixCSC{Float64,Int},
-                             rhs::AbstractVector{Float64})
+# The factorization of `K`: fresh without a cache (or in mode :none), else
+# reused from or stored in the entry `role`. Every call counts one solve.
+_cached_factorization(::Nothing, role::Symbol, K::SparseMatrixCSC{Float64,Int}) = lu(K)
+
+function _cached_factorization(cache::SparseFactorizationCache, role::Symbol, K::SparseMatrixCSC{Float64,Int})
     cache.solves += 1
     if cache.mode === :none
         cache.factorizations_computed += 1
-        return lu(K) \ rhs
+        return lu(K)
     end
     stored = get(cache.matrices, role, nothing)
     if stored !== nothing && _same_matrix(stored, K)
         cache.reuses += 1
-        return cache.factorizations[role] \ rhs
+        return cache.factorizations[role]
     end
     # Remove the entry before anything else: a failure below leaves the role
     # empty, never holding a factorization of another matrix.
@@ -1233,7 +1236,7 @@ function cached_sparse_solve(cache::SparseFactorizationCache, role::Symbol, K::S
     cache.factorizations_computed += 1
     cache.matrices[role] = copy(K)
     cache.factorizations[role] = F
-    return F \ rhs
+    return F
 end
 
 _saddle_solve(K::SparseMatrixCSC{Float64,Int}, rhs::AbstractVector{Float64}, cache = nothing, role::Symbol = :saddle) =
@@ -1241,41 +1244,126 @@ _saddle_solve(K::SparseMatrixCSC{Float64,Int}, rhs::AbstractVector{Float64}, cac
 _saddle_solve(K::AbstractMatrix, rhs::AbstractVector, cache = nothing, role::Symbol = :saddle) = Matrix(K) \ rhs
 
 # A saddle matrix is a function of (ops, L, b, gamma) and of the kind of
-# system (bordered or not), with `ops` fixed for a workspace. When the entry
-# `role` was assembled from data equal bitwise to the present ones, its stored
-# matrix is the matrix `build` would assemble, and the assembly and the
-# comparison of the assembled matrix are skipped. Any other case assembles
-# the matrix and goes through `cached_sparse_solve`, which validates it.
-function _saddle_source_matches(cache::SparseFactorizationCache, role::Symbol, L, b, gamma, gauged::Bool)
+# system (:open, :bordered or :pinned), with `ops` fixed for a workspace.
+# When the entry `role` was assembled from data equal bitwise to the present
+# ones, its stored matrix is the matrix `build` would assemble, and the
+# assembly and the comparison of the assembled matrix are skipped. Any other
+# case assembles the matrix and goes through `_cached_factorization`, which
+# validates it.
+function _saddle_source_matches(cache::SparseFactorizationCache, role::Symbol, L, b, gamma, kind::Symbol)
     L isa SparseMatrixCSC{Float64,Int} && b isa Float64 && gamma isa Float64 || return false
     source = get(cache.sources, role, nothing)
     source === nothing && return false
-    stored_L, b_bits, gamma_bits, stored_gauged = source
-    return stored_gauged == gauged && b_bits == reinterpret(UInt64, b) && gamma_bits == reinterpret(UInt64, gamma) &&
+    stored_L, b_bits, gamma_bits, stored_kind = source
+    return stored_kind === kind && b_bits == reinterpret(UInt64, b) && gamma_bits == reinterpret(UInt64, gamma) &&
            haskey(cache.factorizations, role) && _same_matrix(stored_L, L)
 end
 
-function _assembled_saddle_solve(build, ops, L, b, gamma, gauged::Bool, rhs, cache, role::Symbol)
+# The factorization of the saddle matrix `build(ops, L, b, gamma)` and the
+# matrix itself (the stored copy when the assembly is skipped).
+function _assembled_saddle_factorization(build, ops, L, b, gamma, kind::Symbol, cache, role::Symbol)
     if cache isa SparseFactorizationCache && cache.mode !== :none
-        if _saddle_source_matches(cache, role, L, b, gamma, gauged)
+        if _saddle_source_matches(cache, role, L, b, gamma, kind)
             cache.solves += 1
             cache.reuses += 1
-            return cache.factorizations[role] \ rhs
+            return cache.factorizations[role], cache.matrices[role]
         end
         K = build(ops, L, b, gamma)
-        x = _saddle_solve(K, rhs, cache, role)
-        if K isa SparseMatrixCSC{Float64,Int} && L isa SparseMatrixCSC{Float64,Int} && b isa Float64 &&
-           gamma isa Float64 && haskey(cache.factorizations, role)
-            cache.sources[role] = (copy(L), reinterpret(UInt64, b), reinterpret(UInt64, gamma), gauged)
+        F = _cached_factorization(cache, role, K)
+        if L isa SparseMatrixCSC{Float64,Int} && b isa Float64 && gamma isa Float64 && haskey(cache.factorizations, role)
+            cache.sources[role] = (copy(L), reinterpret(UInt64, b), reinterpret(UInt64, gamma), kind)
         end
-        return x
+        return F, K
     end
-    return _saddle_solve(build(ops, L, b, gamma), rhs, cache, role)
+    K = build(ops, L, b, gamma)
+    return _cached_factorization(cache, role, K), K
+end
+
+function _assembled_saddle_solve(build, ops, L, b, gamma, kind::Symbol, rhs, cache, role::Symbol)
+    L isa SparseMatrixCSC{Float64,Int} && b isa Float64 && gamma isa Float64 && eltype(rhs) === Float64 ||
+        return _saddle_solve(build(ops, L, b, gamma), rhs, cache, role)
+    F, _ = _assembled_saddle_factorization(build, ops, L, b, gamma, kind, cache, role)
+    return F \ rhs
+end
+
+# ------------------------------------------------------------------------------
+# Closed domains through a pinned pressure
+# ------------------------------------------------------------------------------
+
+# The cell whose pressure is pinned (the first of largest volume) and the
+# value added to its diagonal entry (the largest |D| entry, the scale of the
+# divergence rows).
+_pinned_cell(ops::ClassifiedMACOperators) = argmax(ops.cell_volume)
+_pinned_value(ops::ClassifiedMACOperators) = Float64(maximum(abs, nonzeros(sparse(ops.D))))
+
+raw"""
+The matrix `[I - bL  gamma H; D  0] + v e_k e_k'` of a domain without
+pressure faces: the bordered matrix of
+[`build_classified_gauged_saddle_matrix`](@ref) without its border, and the
+value `v` added to the diagonal entry of the pressure of cell `k`
+(`_pinned_cell`, `_pinned_value`). It is nonsingular: the null vector
+`(0, 1)` of the unbordered matrix and its left null vector `(0, W 1)` have
+nonzero entries `1` and `W_k` at the pressure of cell `k`.
+"""
+function _build_pinned_saddle_matrix(ops::ClassifiedMACOperators, L::AbstractMatrix, b::Real, gamma::Real)
+    _check_saddle_arguments(ops, L, b, gamma)
+    nu = size(ops.D, 2)
+    nc = size(ops.D, 1)
+    T = promote_type(eltype(L), typeof(b), typeof(gamma), eltype(ops.H))
+    A = sparse(one(T) * I, nu, nu) - b * sparse(L)
+    K = [A  gamma * ops.H; ops.D  spzeros(T, nc, nc)]
+    k = nu + _pinned_cell(ops)
+    K[k, k] = K[k, k] + _pinned_value(ops)
+    return K
+end
+
+raw"""
+Solution of the bordered system of a domain without pressure faces,
+
+    [A_s  e] [x ]   [rhs]
+    [f'   0] [mu] = [ h ],      A_s = [I - bL  gamma H; D  0],
+
+(`e` the column of ones of the divergence rows, `f` the cell volumes of the
+pressure columns, `h = 0` the gauge) with the factorization of the pinned
+matrix `A_r = A_s + v e_k e_k'` instead of the bordered one. With
+`b = A_r^{-1} e`, `c = A_r^{-1} (v e_k)` and `a = A_r^{-1} rhs`, the solution
+is `x = a - mu b + s c` with `(mu, s)` from the two scalar conditions
+`f'x = h` and `e_k'x = s`; this is the solution of the bordered system in
+exact arithmetic. One step of iterative refinement with the residual of the
+bordered system follows (always one, so the result does not depend on a
+tolerance); it removes the effect of the conditioning of `A_r` in the
+direction of the null vector.
+"""
+function _pinned_bordered_solve(F, A_r, ops::ClassifiedMACOperators, rhs::AbstractVector{Float64})
+    nu, nc = ops.nfree, length(ops.cell_volume)
+    m = nu + nc
+    k = nu + _pinned_cell(ops)
+    v = _pinned_value(ops)
+    e = zeros(m)
+    e[nu + 1:m] .= 1.0
+    f = zeros(m)
+    f[nu + 1:m] .= ops.cell_volume
+    pin = zeros(m)
+    pin[k] = v
+    bvec = F \ e
+    cvec = F \ pin
+    system = [-dot(f, bvec)  dot(f, cvec); -bvec[k]  (cvec[k] - 1.0)]
+    function bordered(main, gauge)
+        a = F \ main
+        mu, s = system \ [gauge - dot(f, a), -a[k]]
+        return a .- mu .* bvec .+ s .* cvec, mu
+    end
+    x, mu = bordered(rhs, 0.0)
+    # Residual of the bordered system: A_s x = A_r x - v e_k x_k.
+    As_x = A_r * x
+    As_x[k] -= v * x[k]
+    dx, dmu = bordered(rhs .- As_x .- mu .* e, -dot(f, x))
+    return x .+ dx, mu + dmu
 end
 
 """
     solve_classified_saddle(ops, L, b, gamma, r, g; rtol, atol=0, factorizations=nothing,
-                            role=:saddle) -> (u, p, multiplier)
+                            role=:saddle, closed_solver=:bordered) -> (u, p, multiplier)
 
 Solve `(I - b L) u + gamma H p = r`, `D u = g`. With a pressure face the
 system of [`build_classified_saddle_matrix`](@ref) is solved and
@@ -1290,6 +1378,14 @@ weighted sum; in exact arithmetic the data must be compatible exactly.
 The system is solved by a sparse LU factorization; with a
 [`SparseFactorizationCache`](@ref) `factorizations`, the factorization is
 reused from, or stored in, its entry `role`.
+
+`closed_solver` selects how the gauged system of a domain without pressure
+faces is solved: `:bordered` (the default) factorizes the bordered matrix;
+`:pinned` factorizes the unbordered matrix with one pinned pressure, which
+has no dense row or column and is much cheaper on fine grids, and recovers
+the solution of the bordered system from it exactly in exact arithmetic,
+followed by one step of iterative refinement. The two agree up to rounding,
+not bitwise.
 """
 function solve_classified_saddle(
     ops::ClassifiedMACOperators,
@@ -1302,12 +1398,16 @@ function solve_classified_saddle(
     atol::Real = 0,
     factorizations = nothing,
     role::Symbol = :saddle,
+    closed_solver::Symbol = :bordered,
 )
+    closed_solver in (:bordered, :pinned) || throw(ArgumentError(
+        "closed_solver must be :bordered or :pinned; got :$closed_solver."
+    ))
     nu, nc = ops.nfree, length(ops.cell_volume)
     length(r) == nu || throw(DimensionMismatch("r must have length $nu."))
     length(g) == nc || throw(DimensionMismatch("g must have $nc cell values."))
     if _is_open(ops)
-        solution = _assembled_saddle_solve(build_classified_saddle_matrix, ops, L, b, gamma, false,
+        solution = _assembled_saddle_solve(build_classified_saddle_matrix, ops, L, b, gamma, :open,
                                            vcat(r, vec(g)), factorizations, role)
         return (u = solution[1:nu], p = solution[nu + 1:end], multiplier = zero(eltype(solution)))
     end
@@ -1319,7 +1419,14 @@ function solve_classified_saddle(
         "$(compatibility.defect) exceeds the tolerance $tolerance (scale $(compatibility.scale)). " *
         "The net prescribed outflow must equal the integral of the growth source."
     ))
-    solution = _assembled_saddle_solve(build_classified_gauged_saddle_matrix, ops, L, b, gamma, true,
+    if closed_solver === :pinned && L isa SparseMatrixCSC{Float64,Int} && eltype(r) === Float64 &&
+       eltype(g) === Float64 && b isa Float64 && gamma isa Float64
+        F, A_r = _assembled_saddle_factorization(_build_pinned_saddle_matrix, ops, L, b, gamma, :pinned,
+                                                 factorizations, role)
+        x, mu = _pinned_bordered_solve(F, A_r, ops, vcat(r, vec(g)))
+        return (u = x[1:nu], p = x[nu + 1:nu + nc], multiplier = mu)
+    end
+    solution = _assembled_saddle_solve(build_classified_gauged_saddle_matrix, ops, L, b, gamma, :bordered,
                                        vcat(r, vec(g), zero(eltype(r))), factorizations, role)
     return (u = solution[1:nu], p = solution[nu + 1:nu + nc], multiplier = solution[end])
 end
