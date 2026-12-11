@@ -41,6 +41,7 @@ benchmarks/
 ├── lid_driven_cavity/            run.jl
 ├── open_cavity/                  run.jl
 ├── channel_obstruction/          run.jl
+├── performance/                  profiling, A/B comparison and thread studies of the solver
 ├── test/                         test suite of this directory
 └── legacy/                       earlier drivers, run in the root environment
 ```
@@ -345,6 +346,14 @@ The package suite, from the repository root:
 ```bash
 julia --project=. -e 'using Pkg; Pkg.test()'
 ```
+
+## Performance
+
+`performance/` holds the scripts that time and profile one step of a case,
+compare the trajectories of two source trees bitwise, and study the Julia and
+BLAS thread counts on a multi-core machine; its `README.md` lists the
+commands, and `CAMPAIGN_LOG.md` records the measurements and the solver
+options they led to (`factorization_reuse`, `closed_saddle_solver`).
 
 ## Legacy drivers
 

@@ -573,3 +573,101 @@ laptop, 1 thread, seconds per step.
 | 32 | 0.047 | 0.025 | 1.9 | 76 / 32 | 1024 / 1054 |
 | 64 | 0.433 | 0.126 | 3.4 | 713 / 143 | 1202 / 1185 |
 | 128 | 8.81 | 0.736 | 12.0 | 9080 / 627 | 2092 / 1588 |
+
+## P7 — validation at 39dfb7c (last numerical change: 5a26b6d)
+
+**Tests** (Julia 1.13.2, `-t 1`).
+- Root suite: 9405 passed, 0 failed or errored. This includes 32 new tests of
+  the pinned closed-domain solve.
+- Benchmark suite (Julia 1.13.2, `-t 1`): 2730 passed, 0 failed or errored.
+- Root suite on Julia 1.12.7 (`-t 1`): 9405 passed, 0 failed or errored.
+  The root manifest is unchanged.
+
+**A/B matrix against 282b480**: 16/16 configurations bitwise identical
+(default options).
+
+**Production studies rerun.** Outputs under `outputs/performance/validation`.
+Same parameters as the stored results, BLAS threads 8 as recorded in their
+manifests. Every column of `errors.csv` except `wall_seconds` is identical
+as text.
+
+| study | rows | wall s, stored (35923f0) | wall s, now |
+|---|---|---|---|
+| homogeneous_expansion time (N=16, 64–1024 steps) | 5 | 17.8 | 6.3 |
+| homogeneous_expansion space (N=16–64, 1024 steps) | 3 | 324.6 | 45.3 |
+| homogeneous_expansion stiff | 4 | 13.6 | 8.9 |
+| twisted_expansion graded time (N=16, 64–2048 steps) | 6 | 74.2 | 35.3 |
+| twisted_expansion uniform time | 6 | 63.8 | 27.7 |
+| twisted_expansion graded and uniform smoke | 2 + 2 | — | — |
+| twisted_expansion uniform space (N=16–64, 1024 steps, T=1) | 3 | 505.4 | 146.4 |
+
+**Physical smoke runs**: the drivers' `--mode=smoke` of the archived tree and
+of this tree. Same Julia, `OPENBLAS_NUM_THREADS=8`. Every CSV is identical
+except timing columns:
+- lid_driven_cavity: 3 files;
+- open_cavity: 4 files;
+- channel_obstruction, pressure drive: 4 files;
+- channel_obstruction, velocity drive: 4 files;
+- kolmogorov_flow: 4 files, including the precursor.
+
+**Legacy integrators.** `benchmarks/legacy/run_biofilm_growth.jl` was run in
+both trees: N=16, T=0.05, direct solver, with `--scheme=sp` (SSP-IMEX) and
+`--scheme=fractional_step`. `steps.csv` is identical for both schemes; the
+summaries differ only in `wall_seconds`.
+
+**Timings: archived tree against this tree.** `results/final_steps.csv`.
+Laptop, 1 Julia thread, 1 BLAS thread, warm, one process at a time. Labels:
+`base` (282b480), `final` (default options), `final_pinned`
+(`closed_saddle_solver = :pinned`).
+
+| case | N | cells | base s/step | optimized s/step | speedup | pinned s/step | speedup (pinned) | MiB/step base / opt | peak RSS MiB base / opt |
+|---|---|---|---|---|---|---|---|---|---|
+| homogeneous_expansion | 32 | 1024 | 0.02576 | 0.004592 | 5.6 | — | — | 38 / 13 | 1150 / 1176 |
+| homogeneous_expansion | 64 | 4096 | 0.1464 | 0.02375 | 6.2 | — | — | 166 / 54 | 1152 / 1175 |
+| homogeneous_expansion | 128 | 16384 | 0.8268 | 0.113 | 7.3 | — | — | 720 / 275 | 1296 / 1355 |
+| homogeneous_expansion | 256 | 65536 | 4.706 | 0.57 | 8.3 | — | — | 3154 / 1190 | 2339 / 2796 |
+| twisted_graded | 32 | 1024 | 0.06441 | 0.02608 | 2.5 | — | — | 75 / 41 | 1186 / 1188 |
+| twisted_graded | 64 | 4096 | 0.27 | 0.1152 | 2.3 | — | — | 317 / 164 | 1191 / 1174 |
+| twisted_graded | 128 | 16384 | 1.364 | 0.4665 | 2.9 | — | — | 1363 / 748 | 1426 / 1375 |
+| twisted_graded | 256 | 65536 | — | 2.113 | — | — | — | — / 3579 | — / 2736 |
+| lid_driven_cavity | 32 | 1024 | 0.05211 | 0.04681 | 1.1 | 0.0262 | 2.0 | 81 / 76 | 1075 / 1054 |
+| lid_driven_cavity | 64 | 4096 | 0.464 | 0.421 | 1.1 | 0.1236 | 3.8 | 734 / 713 | 1071 / 1177 |
+| lid_driven_cavity | 128 | 16384 | 9.049 | 8.84 | 1.0 | 0.7518 | 12.0 | 9165 / 9090 | 1469 / 1722 |
+| lid_driven_cavity | 256 | 65536 | — | — | — | 3.666 | — | — / — | — / 3332 |
+| open_cavity | 32 | 1024 | 0.02805 | 0.02317 | 1.2 | — | — | 35 / 30 | 1054 / 1059 |
+| open_cavity | 64 | 4096 | 0.1255 | 0.1197 | 1.0 | — | — | 154 / 135 | 1053 / 1161 |
+| open_cavity | 128 | 16384 | 0.7492 | 0.675 | 1.1 | — | — | 680 / 608 | 1254 / 1618 |
+| open_cavity | 256 | 65536 | 3.936 | 3.294 | 1.2 | — | — | 2974 / 2688 | 1972 / 3496 |
+| channel_pressure | 16 | 1024 | 0.02283 | 0.01931 | 1.2 | — | — | 34 / 29 | 1049 / 1134 |
+| channel_pressure | 32 | 4096 | 0.1068 | 0.1073 | 1.0 | — | — | 149 / 129 | 1049 / 1155 |
+| channel_pressure | 64 | 16384 | 0.669 | 0.6228 | 1.1 | — | — | 644 / 565 | 1328 / 1565 |
+| channel_velocity | 16 | 1024 | 0.02251 | 0.01852 | 1.2 | — | — | 33 / 29 | 1047 / 1095 |
+| channel_velocity | 32 | 4096 | 0.1066 | 0.1036 | 1.0 | — | — | 147 / 127 | 1049 / 1161 |
+| channel_velocity | 64 | 16384 | 0.6805 | 0.6369 | 1.1 | — | — | 653 / 574 | 1369 / 1637 |
+| kolmogorov_coupled | 32 | 1024 | 0.03137 | 0.005083 | 6.2 | — | — | 38 / 20 | 1015 / 1127 |
+| kolmogorov_coupled | 64 | 4096 | 0.1489 | 0.02337 | 6.4 | — | — | 169 / 63 | 1037 / 1132 |
+| kolmogorov_coupled | 128 | 16384 | 0.8435 | 0.1219 | 6.9 | — | — | 721 / 351 | 1314 / 1590 |
+
+The lid_driven_cavity rows at N=256 were not run with the bordered solver:
+its factorization alone takes 94 s (P5), and the step does two or three.
+The twisted_graded base row at N=256 was not run.
+
+**Reading.**
+- Constant viscosity and equal steps (homogeneous_expansion,
+  kolmogorov_coupled): 6–8× faster. The saddle factorizations are reused, the
+  viscous operator is memoized, and the resource factorization is the main
+  remaining cost.
+- twisted_graded: 2.3–2.9× faster at one Julia thread. The manufactured data
+  dominate; the threaded sampling (P4) scales with `-t`.
+- Variable viscosity (open_cavity, channel): 1.0–1.2× faster. The saddle
+  factorizations change every step and dominate. The reuse of the symbolic
+  analysis brings little.
+- Closed cavity: no gain with the default bordered solve; 2–12× with the
+  opt-in pinned solve.
+
+**Memory.**
+- The cache keeps its factorizations between steps. With variable viscosity
+  this raises the peak RSS at N=256 from 1972 to 3496 MiB (open_cavity),
+  with no reuse of the numeric factorizations.
+- `factorization_reuse = :none` stores nothing and gives the memory of the
+  original code, bitwise equal (tests).
