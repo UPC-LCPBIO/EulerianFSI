@@ -28,6 +28,14 @@ Every change is classified as
 The production default stays in class 1, or in class 2 with quantified
 differences.
 
+"Bitwise identical" is an observation on the machine, libraries and thread
+counts of the comparison (x86-64 Linux, Julia 1.13.2 and 1.12.7, the
+OpenBLAS and SuiteSparse of the Julia distribution, 1 or 8 BLAS threads).
+It is not a guarantee for other processors, library versions, BLAS
+kernels or thread counts. There the results of both trees can change at
+the level of rounding, and whether they stay equal to each other has to be
+checked again, for example with the A/B matrix.
+
 ## P0 — baseline audit
 
 Status: complete.
@@ -252,8 +260,9 @@ The manufactured forcing is now the dominant cost of the twisted expansion
 - GC 12–25%.
 
 **Next.** For variable viscosity the remaining cost is the numeric saddle
-factorization itself. No class-(1) change removes it; it is the subject of
-the ordering study and of P5. The closed cavity's dense kernels are
+factorization itself. None of the class-(1) changes studied here removes
+it (that does not exclude other ones); it is the subject of the ordering
+study and of P5. The closed cavity's dense kernels are
 investigated with `umfpack_options.jl`.
 
 ### UMFPACK strategy and ordering
@@ -673,3 +682,267 @@ The twisted_graded base row at N=256 was not run.
   with no reuse of the numeric factorizations.
 - `factorization_reuse = :none` stores nothing and gives the memory of the
   original code, bitwise equal (tests).
+
+## Follow-up after b02ac74
+
+### Solver options in the benchmark interface
+
+The three solver options (`factorization_reuse`, `closed_saddle_solver`,
+`equal_viscosity`; see the parent README) are parameters of every driver
+and of the performance harness (`--name=value`).
+- They are recorded in each manifest under `provenance.solver_options` and
+  in checkpoint metadata.
+- They are not part of the parameter hash. The stored hashes and
+  checkpoints are unchanged, and a checkpoint can be continued with other
+  solver options.
+- The Kolmogorov precursor inherits them from the case.
+- Defaults reproduce b02ac74 bitwise: `full`, `bordered`, `harmonic`.
+
+### Equal phase viscosities: `equal_viscosity = constant`
+
+With `Lambda_mu = 1` the drivers use `HarmonicPhaseViscosity(mu, mu)`. Its
+evaluation `1/((1-p)/mu + p/mu)` differs from `mu` at the level of rounding
+wherever `0 < p < 1`, so the viscous operator and the saddle matrices
+change at every step even when the step does not.
+
+`constant` selects `ConstantViscosity(mu)` for equal values. `harmonic`, the
+default, keeps the original evaluation.
+
+**Class (2), quantified** (`results/equal_viscosity_ab.csv`). A/B against
+282b480, same step sequence; the times and the step sequence are bitwise
+equal in every configuration:
+
+| configuration | U, V max rel | phi max rel | pressure max rel | ledgers/reports max rel |
+|---|---|---|---|---|
+| lid32 (30 steps), lid32_restart | 1.3e-14, 2.6e-14 | 8.3e-16 | 5.0e-15 | 6.4e-13 |
+| lid32_rejections | 2.6e-14, 6.6e-14 | 2.2e-16 | 2.4e-15 | 5.0e-14 |
+| open_cavity32 | 7.8e-14, 7.5e-13 | 9.9e-15 | 3.3e-13 | 1.1e-12 |
+| channel_pressure16 | 8.1e-13, 8.3e-12 | 3.8e-14 | 2.1e-13 | 1.1e-10 |
+| channel_velocity16 (with rejections) | 2.6e-13 (1.0e-12), 9.2e-12 (1.1e-11) | 1.0e-14 | 4.6e-14 | 7.6e-12 |
+| lid16_fluid, kolmogorov_coupled16, kolmogorov_fluid16 | bitwise | bitwise | bitwise | bitwise |
+
+The fluid-only and phase-free configurations are bitwise equal: with
+`phi = 0` the harmonic evaluation returns `mu` exactly.
+
+**Repetition of the step under the drivers' controllers**
+(`step_repetition.jl`, `results/viscosity_repetition.csv`). Runs start at
+t = 0 and use the cases' own controllers. A step repeats when it equals the
+previous step bitwise.
+
+| case | N | steps | dt repeated | limited by: CFL / elastic / dt_max | harmonic: fact., reuses, viscous assemblies per step | constant: same | s/step harmonic → constant |
+|---|---|---|---|---|---|---|---|
+| lid_driven_cavity | 32 | 300 | 20% | 99 / 0 / 1% | 4.00, 0, 2.00 | 3.79, 0.40, 0.00 | 0.0470 → 0.0457 |
+| lid_driven_cavity | 64 | 150 | 0% | 99 / 1 / 0% | 4.00, 0, 1.99 | 4.00, 0, 0.01 | 0.424 → 0.425 |
+| lid_driven_cavity (pinned) | 64 | 150 | 0% | 99 / 1 / 0% | 4.00, 0, 1.99 | 4.00, 0, 0.01 | 0.122 → 0.117 |
+| open_cavity | 32 | 300 | 31% | 91 / 0 / 9% | 4.00, 0, 2.00 | 3.53, 0.63, 0.00 | 0.0204 → 0.0189 |
+| open_cavity | 64 | 150 | 11% | 89 / 11 / 0% | 4.00, 0, 2.00 | 3.79, 0.23, 0.01 | 0.113 → 0.109 |
+| channel_pressure | 16 | 300 | 25% | 67 / 33 / 0% | 4.00, 0, 2.00 | 3.54, 0.50, 0.00 | 0.0198 → 0.0173 |
+| channel_pressure | 32 | 200 | 6% | 88 / 12 / 0% | 4.00, 0, 2.00 | 3.94, 0.12, 0.01 | 0.107 → 0.102 |
+| channel_velocity | 32 | 200 | 4% | 92 / 8 / 0% | 4.00, 0, 2.00 | 3.96, 0.08, 0.01 | 0.103 → 0.0996 |
+| kolmogorov_growing | 32 | 109 | 6% | 100 / 0 / 0% | 4.00, 0, 2.00 | 3.94, 0.13, 0.01 | 0.0253 → 0.0262 |
+| kolmogorov_growing | 64 | 150 | 14% | 100 / 0 / 0% | 4.00, 0, 2.00 | 3.79, 0.28, 0.01 | 0.132 → 0.131 |
+
+**Why the step rarely repeats.** The advective (CFL) limit changes with the
+velocity at every step. The elastic-wave limit `factor h / sqrt(modulus max
+phi)` and `dt_max` are constant, but `advance!` divides the remaining
+interval to the next output time into equal steps, so a constant candidate
+repeats only within one interval. Repeated steps occur in the start-up from
+rest and in the elastic- or `dt_max`-limited stretches.
+
+**Short timings from rest** (`profile_step.jl`, 10–30 steps;
+`results/viscosity_memory_steps.csv`) overstate the gain. These steps are
+all `dt_max`- or elastic-limited and repeat:
+- open_cavity drops from 0.70 to 0.12 s/step (mean) at N=128 and from 3.6
+  to 0.56 s/step at N=256;
+- channel_pressure at Ny=64 drops from 0.63 to 0.21–0.26 s/step.
+
+The whole-run figures are below. The `kolmogorov_growing` rows of that file
+were written before `profile_step.jl` counted the cache statistics from the
+build. Their per-step counters are divided by the precursor steps as well
+and are too small; their times are unaffected.
+
+**Whole runs of the drivers** (`--blas_threads=1`, one process at a time,
+outputs under `outputs/performance/viscosity_drivers`). The step sequence
+is the same for both values: equal step counts and final times.
+
+| run | steps | wall s harmonic → constant | largest difference of a physical series column (column-scaled) |
+|---|---|---|---|
+| lid_driven_cavity `--mode=run --N=32` (T = 8.2) | 10825 | 826 → 786 (−5%) | 1.1e-11 (stored minimum eigenvalue), 1.6e-12 (kinetic energy) |
+| open_cavity `--mode=run --N=64` (T = 2) | 1018 | 162 → 153 (−6%) | 3.1e-12 (aperture outflow) |
+| channel_obstruction pressure, Ny = 32, T = 5 | 2708 | 324 → 265 (−18%) | 6.3e-13 |
+| channel_obstruction velocity, Ny = 16 (stopped at t = 1.858 by the stop rule) | 1065 | 56 → 54 (−4%) | 1.9e-13 |
+| kolmogorov_flow growth continuation, N = 32, from the stored checkpoint | 419 | 30.3 → 29.9 (−1%) | 4.4e-12 |
+
+The columns that are themselves rounding-level quantities differ by a
+relative O(1) between the two runs. These are the constraint, gauge and
+balance defects and the determinant error, and their values stay at
+rounding level in both.
+
+**Compatibility of the stored checkpoint.** The continuation from the
+stored precursor checkpoint (written by an earlier commit) runs with the
+solver options at their defaults. Its series agrees with the stored
+`control_growing` series up to the BLAS-thread rounding: the stored run used
+8 BLAS threads, this one 1. Run again with `--blas_threads=8`, the continuation is
+bitwise identical to the stored one: the series and all 21 field
+snapshots.
+
+**Decision.** `harmonic` stays the default: the gain over whole runs is
+small and the change is class (2). `constant` is available per run and
+recorded in the manifest.
+
+### The pinned closed-domain solve: derivation and production verification
+
+The derivation (invertibility, recovery of the bordered solution, gauge,
+refinement) is in `closed_domain_solver.md`. The solver is selected with
+`--closed_saddle_solver=pinned` in every driver and in the harness.
+
+**Production configuration.** `lid_driven_cavity/run.jl --mode=run
+--Re=100 --Ca=10` (the defaults), `--blas_threads=1`. Each run was done with
+both solvers (`results/closed_solver_production.csv`,
+`closed_solver_production_solves.csv`; outputs under
+`outputs/performance/pinned_production`):
+
+| run | steps | wall bordered | wall pinned | peak RSS MiB bordered / pinned |
+|---|---|---|---|---|
+| impulsive lid, N = 64, T = 8.2 | 21821 | 19737 s (5.5 h) | 2925 s (49 min) | 1095 / 1098 |
+| smooth lid, N = 64, T = 8.2 | 4608 | 2162 s | 684 s | 1053 / 1101 |
+| impulsive lid, N = 128, T = 0.3 | 353 | 3412 s | 312 s | 1634 / 1293 |
+
+**Trajectories** (`closed_solver_check.jl --mode=compare`).
+- **Steps.** The step sequences are equal: step counts, rejections (0) and
+  `last_dt` are equal in every row.
+- **Snapshots.** Every field (U, V, phi, pressure, resource, the three
+  tensor components) agrees, as a maximum over the snapshots, to 1.3e-13
+  relative at N = 64 smooth, 2.7e-13 at N = 64 impulsive and 3.9e-14 at
+  N = 128.
+- **Series columns.** Kinetic energy, shape, centroid, moments, bounds,
+  eigenvalues, pressure maximum, phase and resource integrals agree to
+  2.4e-13 relative or better.
+- **Rounding-level columns.** Maximum over each run (bordered / pinned):
+
+| run | divergence constraint | gauge multiplier | phase, complement, resource defects | non-SPD cells |
+|---|---|---|---|---|
+| impulsive 64 | 4.9e-11 / 2.8e-13 | 1.5e-14 / 1.4e-12 | ≤ 8.2e-15 / ≤ 8.0e-15 | 0 / 0 |
+| smooth 64 | 8.8e-12 / 7.6e-15 | 1.6e-15 / 2.5e-13 | ≤ 8.0e-15 / ≤ 8.1e-15 | 0 / 0 |
+| impulsive 128 | 8.9e-12 / 1.4e-14 | 4.2e-16 / 2.0e-13 | ≤ 5.1e-15 / ≤ 5.1e-15 | 0 / 0 |
+
+The mixture defect and outflows are 0 in every run.
+- The pinned solve meets the constraint two to three orders of magnitude
+  more accurately.
+- Its multiplier, zero in exact arithmetic, is a rounding-level quantity in
+  both solves. With pinning it is larger, at most 1.4e-12, against a
+  pressure of order 1e3 in that run.
+
+**Saddle systems at the stored states** (`--mode=solves`: the predictor and
+corrector matrices of each snapshot, with test data). Maxima over the
+snapshots:
+
+| run | solver | momentum residual | divergence defect | gauge | difference from bordered u / p |
+|---|---|---|---|---|---|
+| impulsive 64 | bordered | 7.3e-15 | 9.2e-15 | 1.3e-13 | — |
+| | pinned | 1.8e-16 | 9.1e-17 | 7.0e-17 | 8.4e-15 / 3.7e-12 |
+| smooth 64 | bordered | 1.2e-14 | 1.1e-14 | 2.2e-13 | — |
+| | pinned | 2.5e-16 | 7.0e-17 | 3.1e-17 | 1.3e-14 / 2.9e-13 |
+| impulsive 128 | bordered | 2.5e-14 | 1.5e-14 | 1.8e-14 | — |
+| | pinned | 2.3e-16 | 6.8e-17 | 1.5e-17 | 2.6e-14 / 9.9e-14 |
+
+The quantities are normalized as follows:
+- momentum: relative to the largest term;
+- divergence: relative to `max |D| |u|`;
+- gauge: `|1' W p| / (1' W |p|)`.
+
+**The impulsive configuration (both solvers; it predates this work).**
+From t ≈ 4, when the disk comes within a few cells of a wall, the impulsive
+run changes regime:
+- the kinetic energy grows from 0.03 to 1.6 (N = 64) and to 5.0 (N = 32);
+- the pressure maximum grows from about 2 to 1e3;
+- the step falls from 1.7e-3 to 7.7e-5 (N = 64).
+
+The stored production run at N = 32 shows the same, with 10825 steps; the
+smooth configuration does not (KE ≈ 0.013). This is a question for the
+physical study, not for the solver. Its practical effect: the impulsive
+production run at N = 64 needs 21821 steps rather than the 4–5 thousand
+projected from the early step size.
+
+### Memory: factorizations that are not reused
+
+- **The initial projection.** Its factorization (role `:compatible`) is
+  released after the projection, which runs at the start and when the solid
+  is inserted.
+- **Matrices that change.** A role whose matrix changed at `release_after`
+  (2) consecutive factorizations frees its numeric factors after the solve.
+  It keeps the symbolic analysis and the copy of the matrix. Its next
+  factorization is computed into the same object with the stored symbolic
+  analysis (`:full`) or from scratch (`:numeric`), as before.
+- Roles whose matrix repeats keep their factors. Results are bitwise
+  unchanged: the A/B matrix is 16/16 bitwise and the tests check that the
+  modes give equal trajectories.
+
+Default options, `b02ac74` against this tree, alternated, two repeats each
+(`results/memory_policy_steps_b02ac74.csv`, `_working.csv`):
+
+| case | N | s/step b02ac74 | s/step now | peak RSS MiB b02ac74 → now | cached factors MiB |
+|---|---|---|---|---|---|
+| open_cavity | 128 | 0.671, 0.685 | 0.691, 0.712 | 1692–1711 → 1305–1307 | 172 → 6 |
+| open_cavity | 256 | 3.43, 3.37 | 4.15*, 3.47 | 3508–3884 → 2502–2507 | 916 → 24 |
+| lid_driven_cavity (pinned) | 128 | 0.799, 0.716 | 0.847, 0.724 | 1704–1717 → 1307–1321 | 175 → 6 |
+| channel_pressure | 64 | 0.636, 0.627 | 0.799*, 0.633 | 1521–1634 → 1330–1339 | 151 → 6 |
+| kolmogorov_coupled | 128 | 0.131, 0.111 | 0.104, 0.100 | 1517–1586 → 1367–1378 | 199 → 146 |
+| homogeneous_expansion | 256 | 0.610, 0.565 | 0.550, 0.585 | 2728–2739 → 2352–2366 | 1041 → 767 |
+| twisted_graded | 128 | 0.479, 0.482 | 0.468, 0.462 | 1478–1537 → 1358–1366 | 199 → 145 |
+
+\* Single outliers. The other repeat, and the comparison of
+`release_after` 2 against "never" in the same tree
+(`viscosity_memory_steps.csv`: 3.70 vs 3.53, 0.704 vs 0.708, 0.670 vs
+0.656), show no systematic cost of the release.
+
+**Effect on memory.**
+- The peak RSS of the variable-viscosity cases falls by 13–35%. At
+  N = 256 the open cavity peaks at 2.5 GiB instead of 3.5–3.9 GiB; the
+  original code needed 2.0 GiB (282b480).
+- The remaining peak is the transient of one factorization and the
+  per-step temporaries, not the cache.
+
+**Effect on runtime.**
+- Runtimes are within the spread of the repeats.
+- open_cavity at N=128 is 3–4% slower in both repeats, which is at the
+  edge of that spread.
+
+### Scalar differential operators of the phase boundary conditions
+
+`scalar_gradient` assembled the scalar operators of the phase boundary
+conditions at every call, twice per freeze.
+- The workspace now holds a `ScalarOperatorMemo` (four entries) keyed on
+  the identity of the metrics and on the bitwise value of the boundary
+  conditions.
+- A hit returns the operators of a fresh assembly of the same data, so the
+  results are bitwise equal (A/B 16/16; tests).
+- It is used only with factorization reuse (`:none` stays the original
+  path), and it is not shared between workspaces: a `deepcopy` gets an
+  empty memo.
+- Its gain is part of the "now" column above, for example
+  kolmogorov_coupled N=128: 0.111–0.131 → 0.100–0.104 s/step.
+
+### Kolmogorov precursor at N=128: the step-start constraint check
+
+The harness case `kolmogorov_growing` at N=128 first advanced the precursor
+straight to `precursor_T`. The run stopped at step 879 because the
+step-start check of the scheme failed: `max |D u - G| = 6.097e-8` against
+the absolute tolerance `stage1_constraint_atol + stage1_constraint_rtol
+max(|G|, 1) = 6.0e-8`.
+
+The behaviour predates this work:
+- the same value occurs with `factorization_reuse = :none`;
+- the driver's own precursor (`--mode=precursor --N=128`) completes, and
+  is bitwise identical between 282b480 and this tree (1216 steps; series
+  and every checkpoint array equal), 986 s → 834 s.
+
+The difference is the step sequence. The driver advances in
+`series_interval` segments, the harness went straight to `precursor_T`.
+The end-of-step defect `max |D u^{n+1} - G(phi^{n+1}, c^{n+1})|` is not
+at rounding level in this case: it reaches 4.7e-8 along the driver's
+sequence and 6.1e-8 along the other. That is 78% and 102% of the
+tolerance.
+
+The harness now advances the precursor in the driver's segments. No
+tolerance was changed. Precursors at N ≥ 128 run close to the check.
