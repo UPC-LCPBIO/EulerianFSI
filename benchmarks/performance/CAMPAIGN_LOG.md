@@ -30,7 +30,7 @@ differences.
 
 ## P0 — baseline audit
 
-Status: in progress.
+Status: complete.
 
 ### Steady cost per step (`results/p0_steps.csv`)
 
@@ -285,9 +285,11 @@ neither is adopted:
   the memory;
 - another treatment of the gauge, for example pinning one pressure.
 
-Pinning one pressure would also move the absorption of rounding from the
-multiplier to one cell's divergence equation, which changes the realized
-divergence. It is not considered further.
+Pinning one pressure alone would also move the absorption of rounding from
+the multiplier to one cell's divergence equation, which changes the realized
+divergence. The opt-in solve of P5 avoids this: it uses the pinned
+factorization only to solve the bordered system itself (see "Closed domains:
+pinned pressure").
 
 ## P2 — assembly of unchanged operators
 
