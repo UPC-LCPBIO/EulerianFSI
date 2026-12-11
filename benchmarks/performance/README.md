@@ -81,7 +81,12 @@ may lie outside the repository:
 
     julia --project=benchmarks -e 'using Pkg; Pkg.instantiate()'
     benchmarks/performance/thread_study.sh --output=/path/to/thread_study \
-        --grids="64 128 256" --threads="1 2 4 8 16" --steps=10
+        --max_cpus=16 --grids="64 128 256" --threads="1 2 4 8 16" --steps=10
+
+    # The same with the pinned closed-domain solve and the processes bound
+    # to CPUs 0-15:
+    benchmarks/performance/thread_study.sh --output=/path/to/thread_study_pinned \
+        --max_cpus=16 --cpu_list=0-15 --solver_options="--closed_saddle_solver=pinned"
 
 - BLAS threads speed up only the factorizations with large dense fronts (the
   closed cavity) and change the rounding (class 2 in `CAMPAIGN_LOG.md`).
@@ -91,8 +96,18 @@ may lie outside the repository:
   throughput rows with the single-process speedups: single-threaded runs side
   by side are usually the most efficient use of the cores.
 
-Before every run the script checks the available memory
-(`--min_available_gib`, default 8). Before k simultaneous runs it requires k
-times the peak memory measured in the single run of the same case and grid.
-A launcher prefix (for example a NUMA binding) can be given in the
-environment variable `LAUNCHER`.
+`--max_cpus` is required: a run that needs more CPUs (BLAS threads, Julia
+threads or simultaneous processes) is skipped and recorded, and nothing is
+derived from the number of processors. `--cpu_list` binds the processes
+with `taskset` (process i of a throughput run to the i-th CPU of the list).
+`--solver_options` passes solver options to every run, and the CSV rows
+record them. Before every run the script checks the available memory
+(`--min_available_gib`, default 8). Before k simultaneous runs it requires
+1.2 k times the peak memory measured in the single run of the same case and
+grid, within `--max_total_memory_gib` if given; while processes run it stops
+them all if the available memory falls below `--memory_floor_gib` (default
+2). Every exit status is recorded in `status.csv`; a failed single run skips
+the other studies of its case and grid, incomplete throughput runs are kept
+out of `throughput.csv`, and the script exits with status 1 if any run failed
+or was stopped. A launcher prefix (for example a NUMA binding) can be given
+in the environment variable `LAUNCHER`.
