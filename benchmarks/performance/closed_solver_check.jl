@@ -2,7 +2,11 @@
 # driver (benchmarks/lid_driven_cavity/run.jl --mode=run), one run with each
 # closed_saddle_solver.
 #
-#   # Compare the time series and the field snapshots of two runs:
+#   # Compare the time series and the field snapshots of two runs. Both must
+#   # be complete runs (manifest status "completed") of the same parameters,
+#   # with the same final time, steps, series rows and times, snapshots and
+#   # fields; otherwise, or with nonfinite values in one run only, the
+#   # script lists the problems and exits with status 1:
 #   julia --project=benchmarks benchmarks/performance/closed_solver_check.jl --mode=compare \
 #       --a=<run directory, bordered> --b=<run directory, pinned> [--results=file.csv --label=name]
 #
@@ -24,6 +28,7 @@ using LinearAlgebra
 using SparseArrays
 using Printf
 using DelimitedFiles
+using TOML
 
 const U = BenchmarkUtilities
 const E = LidDrivenCavityBenchmark.EulerianFSI
@@ -52,35 +57,140 @@ read_series(dir) = readdlm(joinpath(dir, "series.csv"), ',', Any; header=true)
 
 relative(a, b, scale) = scale > 0 ? abs(a - b) / scale : (a == b ? 0.0 : Inf)
 
-function compare_runs(a, b, results, label)
-    (A, header), (B, header_b) = read_series(a), read_series(b)
-    vec(header) == vec(header_b) || error("the series have different columns")
-    rows = min(size(A, 1), size(B, 1))
-    @printf("series: %d rows (a %d, b %d)\n", rows, size(A, 1), size(B, 1))
-    for (j, name) in enumerate(vec(header))
-        x = Float64.(A[1:rows, j]); y = Float64.(B[1:rows, j])
-        scale = maximum(abs, filter(isfinite, vcat(x, y)); init=0.0)
-        worst = maximum((relative(x[i], y[i], scale) for i in 1:rows if isfinite(x[i]) && isfinite(y[i])); init=0.0)
-        final = (x[end], y[end])
-        @printf("  %-38s max |a-b|/max|.| %.2e   final a %.6e  b %.6e\n", name, worst, final...)
-        write_row(results, (label=label, kind="series", name=String(name), time=NaN,
-                            max_relative_difference=worst, final_a=final[1], final_b=final[2]))
-    end
-    for index in sort(filter(f -> endswith(f, ".toml"), readdir(joinpath(a, "snapshots"))))
-        path_b = joinpath(b, "snapshots", index)
-        isfile(path_b) || continue
-        fa, ma = U.read_field_snapshot(joinpath(a, "snapshots", index))
-        fb, _ = U.read_field_snapshot(path_b)
-        t = haskey(ma, "time") ? U.float_from_bits(ma["time"]) : NaN
-        for name in sort(collect(keys(fa)))
-            x, y = fa[name], fb[name]
-            scale = max(maximum(abs, x), maximum(abs, y))
-            worst = scale > 0 ? maximum(abs.(x .- y)) / scale : 0.0
-            @printf("  %s %-10s max |a-b|/max|.| %.2e\n", index, name, worst)
-            write_row(results, (label=label, kind="snapshot", name="$(index):$(name)", time=t,
-                                max_relative_difference=worst, final_a=NaN, final_b=NaN))
+# Values of two runs at the same positions: the largest difference relative
+# to the largest magnitude, over the positions where both are finite, and the
+# number of positions where one is finite and the other is not, or both are
+# nonfinite but differ (NaN against Inf, or Inf of the other sign).
+function finite_difference(x::AbstractArray, y::AbstractArray)
+    mismatches = 0
+    worst = 0.0
+    scale = 0.0
+    for (u, v) in zip(x, y)
+        if isfinite(u) && isfinite(v)
+            scale = max(scale, abs(u), abs(v))
+        elseif isfinite(u) != isfinite(v) || !isequal(u, v)
+            mismatches += 1
         end
     end
+    for (u, v) in zip(x, y)
+        isfinite(u) && isfinite(v) || continue
+        worst = max(worst, scale > 0 ? abs(u - v) / scale : (u == v ? 0.0 : Inf))
+    end
+    return worst, mismatches
+end
+
+read_manifest(dir) = isfile(joinpath(dir, "manifest.toml")) ? TOML.parsefile(joinpath(dir, "manifest.toml")) : nothing
+
+# Structural checks of the two runs: complete runs of the same case and
+# parameters (the output directory aside), ending at the same time after the
+# same number of steps. Solver options and thread counts may differ and are
+# reported.
+function check_manifests!(problems, a, b)
+    ma, mb = read_manifest(a), read_manifest(b)
+    for (name, m) in (("a", ma), ("b", mb))
+        m === nothing && push!(problems, "run $name has no manifest.toml (incomplete run?)")
+    end
+    (ma === nothing || mb === nothing) && return
+    # The parameter hash covers the output directory, a parameter of the
+    # drivers, so the parameters are compared one by one without it.
+    for key in ("case", "case_version")
+        get(ma, key, nothing) == get(mb, key, nothing) ||
+            push!(problems, "$key differs: $(get(ma, key, nothing)) / $(get(mb, key, nothing))")
+    end
+    pa = filter(kv -> kv.first != "output_directory", get(ma, "parameters", Dict()))
+    pb = filter(kv -> kv.first != "output_directory", get(mb, "parameters", Dict()))
+    for key in sort(collect(union(keys(pa), keys(pb))))
+        isequal(get(pa, key, nothing), get(pb, key, nothing)) ||
+            push!(problems, "parameter $key differs: $(get(pa, key, nothing)) / $(get(pb, key, nothing))")
+    end
+    sa, sb = get(ma, "summary", Dict()), get(mb, "summary", Dict())
+    for (name, summary) in (("a", sa), ("b", sb))
+        get(summary, "status", "") == "completed" ||
+            push!(problems, "run $name did not complete: status $(get(summary, "status", "missing")) $(get(summary, "message", ""))")
+    end
+    for key in ("final_time", "steps", "rejections")
+        isequal(get(sa, key, nothing), get(sb, key, nothing)) ||
+            push!(problems, "summary $key differs: $(get(sa, key, nothing)) / $(get(sb, key, nothing))")
+    end
+    for (name, m) in (("a", ma), ("b", mb))
+        prov = get(m, "provenance", Dict())
+        options = get(prov, "solver_options", Dict())
+        println("  run $name: solver options ", join(["$k=$v" for (k, v) in sort(collect(options))], ", "),
+                "; julia_threads ", get(prov, "julia_threads", "?"), ", blas_threads ", get(prov, "blas_threads", "?"),
+                "; final time ", get(get(m, "summary", Dict()), "final_time", "?"))
+    end
+    return
+end
+
+snapshot_indices(dir) = isdir(joinpath(dir, "snapshots")) ?
+    Set(filter(f -> endswith(f, ".toml"), readdir(joinpath(dir, "snapshots")))) : Set{String}()
+
+"""
+    compare_runs(a, b, results, label) -> problems
+
+Compare two runs of the driver: their manifests (see `check_manifests!`),
+their series (same columns and rows, the same `time` in every row) and their
+snapshots (the same snapshots, fields, shapes and times). Every structural
+difference and every nonfinite mismatch is a problem; the differences of
+finite values are reported. Returns the list of problems.
+"""
+function compare_runs(a, b, results, label)
+    problems = String[]
+    check_manifests!(problems, a, b)
+    (A, header), (B, header_b) = read_series(a), read_series(b)
+    names = vec(header)
+    names == vec(header_b) || push!(problems, "the series have different columns")
+    size(A, 1) == size(B, 1) || push!(problems, "the series have $(size(A, 1)) and $(size(B, 1)) rows")
+    rows = min(size(A, 1), size(B, 1))
+    @printf("series: %d rows (a %d, b %d)\n", rows, size(A, 1), size(B, 1))
+    if names == vec(header_b)
+        time_col = findfirst(==("time"), names)
+        if time_col === nothing
+            push!(problems, "the series have no time column")
+        elseif !isequal(Float64.(A[1:rows, time_col]), Float64.(B[1:rows, time_col]))
+            push!(problems, "the series rows are at different times")
+        end
+        for (j, name) in enumerate(names)
+            x = Float64.(A[1:rows, j]); y = Float64.(B[1:rows, j])
+            worst, mismatches = finite_difference(x, y)
+            mismatches > 0 && push!(problems, "series column $name: $mismatches nonfinite mismatches")
+            @printf("  %-38s max |a-b|/max|.| %.2e   nonfinite mismatches %d   final a %.6e  b %.6e\n",
+                    name, worst, mismatches, x[end], y[end])
+            write_row(results, (label=label, kind="series", name=String(name), time=NaN, max_relative_difference=worst,
+                                nonfinite_mismatches=mismatches, final_a=x[end], final_b=y[end]))
+        end
+    end
+    ia, ib = snapshot_indices(a), snapshot_indices(b)
+    ia == ib || push!(problems, "snapshot sets differ: only in a $(sort(collect(setdiff(ia, ib)))), " *
+                                "only in b $(sort(collect(setdiff(ib, ia))))")
+    isempty(ia) && push!(problems, "run a has no snapshots")
+    for index in sort(collect(intersect(ia, ib)))
+        fa, ma = U.read_field_snapshot(joinpath(a, "snapshots", index))
+        fb, mb = U.read_field_snapshot(joinpath(b, "snapshots", index))
+        ta = haskey(ma, "time") ? U.float_from_bits(ma["time"]) : NaN
+        tb = haskey(mb, "time") ? U.float_from_bits(mb["time"]) : NaN
+        isequal(ta, tb) && isfinite(ta) || push!(problems, "snapshot $index: times $ta / $tb")
+        keys(fa) == keys(fb) || push!(problems, "snapshot $index: fields $(sort(collect(keys(fa)))) / $(sort(collect(keys(fb))))")
+        for name in sort(collect(intersect(keys(fa), keys(fb))))
+            x, y = fa[name], fb[name]
+            if size(x) != size(y)
+                push!(problems, "snapshot $index field $name: shapes $(size(x)) / $(size(y))")
+                continue
+            end
+            worst, mismatches = finite_difference(x, y)
+            mismatches > 0 && push!(problems, "snapshot $index field $name: $mismatches nonfinite mismatches")
+            @printf("  %s %-10s max |a-b|/max|.| %.2e   nonfinite mismatches %d\n", index, name, worst, mismatches)
+            write_row(results, (label=label, kind="snapshot", name="$(index):$(name)", time=ta,
+                                max_relative_difference=worst, nonfinite_mismatches=mismatches, final_a=NaN, final_b=NaN))
+        end
+    end
+    if isempty(problems)
+        println("STRUCTURE MATCHES: complete runs with the same parameters, rows, times, snapshots and fields")
+    else
+        println("STRUCTURE MISMATCH ($(length(problems)) problems):")
+        foreach(q -> println("  - ", q), problems)
+    end
+    return problems
 end
 
 function check_solves(run, results, label, overrides)
@@ -134,7 +244,8 @@ function main(args)
     results = get(named, "results", "")
     label = get(named, "label", "")
     if mode == "compare"
-        compare_runs(named["a"], named["b"], results, label)
+        problems = compare_runs(named["a"], named["b"], results, label)
+        isempty(problems) || exit(1)
     elseif mode == "solves"
         check_solves(named["run"], results, label, rest)
     else
